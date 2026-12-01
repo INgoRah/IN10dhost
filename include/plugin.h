@@ -123,7 +123,9 @@ public:
 			0 - ok, nothing done and continue processing alarms (default)
 			1 - Handled, continue processing alarms
 			2 - Handled and no more action allowed, stop processing alarms
-		8 - a device changed, ev.data: bus, type, rom and the new state
+		8 - a device changed, ev.data: bus, type, rom and the new state;
+		    "state": "stale", "running" (no longer stale) or
+		    "unplugged" (removed), see OwDev::stale and OwDev::removed
 		9 - a ds2408 was reset by its watchdog, ev.val = bus number,
 		    ev.data: bus, type, rom, status (0x88 watchdog, 0x80
 		    power-on or brown-out), brightness, threshold. Its cached

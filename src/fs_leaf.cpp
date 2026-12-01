@@ -20,10 +20,14 @@ const FsEntry<FsLeaf> FsLeaf::table[] = {
 	{ "settings/save_interval", 5, 0, false, nullptr, nullptr, &FsLeaf::r_save_interval, &FsLeaf::w_save_interval },
 	// write anything: saves the config now
 	{ "settings/save", 1, 0, false, nullptr, nullptr, nullptr, &FsLeaf::w_save },
+	// write a ROM: drops that device, also from the config
+	{ "settings/unplug", 1, 0, false, nullptr, nullptr, nullptr, &FsLeaf::w_unplug },
 	// write anything: saves status/1wire.vcd to the log dir now
 	{ "settings/vcd_save", 1, 0, false, nullptr, nullptr, nullptr, &FsLeaf::w_1wire_save },
 	{ "status/version", 0, 0, false, nullptr, &FsLeaf::version_size, &FsLeaf::r_version, nullptr },
 	{ "status/health", 0, 0, false, nullptr, &FsLeaf::health_size, &FsLeaf::r_health, nullptr },
+	// the devices not polled, "<rom>" adds, "-<rom>" removes
+	{ "status/stale", 0, 0, false, nullptr, &FsLeaf::stale_size, &FsLeaf::r_stale, &FsLeaf::w_stale },
 	// TODO query the real size: ow.log_size()
 	{ "status/1wire.vcd", 218 + (1024 * 30), 0, false, nullptr, nullptr, &FsLeaf::r_1wire, nullptr },
 };
@@ -84,6 +88,65 @@ int FsLeaf::r_save_interval(char* buf, size_t size, bool, int)
 {
 	std::snprintf(buf, size, "%d", ow.get_save_interval());
 	return std::strlen(buf);
+}
+
+/* A ROM as written to a file, in any form OwDev::canonical_rom()
+   takes (the CRC byte may be left out), "-" in front sets off. False
+   when it is too short for one. */
+static bool parse_rom(const char* buf, size_t size, std::string& rom, bool& off)
+{
+	rom.assign(buf, size);
+	while (!rom.empty() && (rom.back() == '\n' || rom.back() == '\r' || rom.back() == '\0'))
+		rom.pop_back();
+	off = !rom.empty() && rom[0] == '-';
+	if (off)
+		rom.erase(0, 1);
+	return rom.size() >= 14;
+}
+
+int FsLeaf::w_unplug(const char* buf, size_t size, int)
+{
+	std::string rom;
+	bool off;
+
+	if (!parse_rom(buf, size, rom, off) || off)
+		return -EINVAL;
+	int r = ow.unplug(rom);
+	return r < 0 ? r : (int)size;
+}
+
+/* one ROM per line */
+std::string FsLeaf::stale_text() const
+{
+	std::string s;
+
+	for (int bus = 0; bus < ow.bus_count(); bus++)
+		for (const OwDev* dev : ow.list_devices(bus))
+			if (dev->stale)
+				s += dev->rom + "\n";
+	return s;
+}
+
+int FsLeaf::r_stale(char* buf, size_t size, bool, int)
+{
+	std::snprintf(buf, size, "%s", stale_text().c_str());
+	return std::strlen(buf);
+}
+
+int FsLeaf::stale_size(int) const
+{
+	return (int)stale_text().size();
+}
+
+int FsLeaf::w_stale(const char* buf, size_t size, int)
+{
+	std::string rom;
+	bool off;
+
+	if (!parse_rom(buf, size, rom, off))
+		return -EINVAL;
+	int r = ow.set_stale(rom, !off);
+	return r < 0 ? r : (int)size;
 }
 
 // seconds, 0 switches the timer off, at most a day

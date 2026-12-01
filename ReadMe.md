@@ -90,6 +90,8 @@ leaves either the old or the new file, never a broken one.
   the start (also those the log level does not show) and the last one
   of each with its time
 - `1wire.vcd`: the recent 1-Wire bus traffic as a VCD trace
+- `stale`: the devices not polled, one ROM per line; writable, see
+  [stale and unplugged devices](#stale-and-unplugged-devices)
 
 ```
 uptime 86400
@@ -109,6 +111,32 @@ cannot be written): at shutdown, when a ds2408 reports a watchdog reset
 ```sh
 echo 1 > /mnt/1wire/settings/vcd_save          # save the trace now
 ```
+
+## stale and unplugged devices
+
+A device that does not work reliably can be marked stale: it is no
+longer polled, everything else stays as it is - it is listed, can be
+read and switched, and keeps its config (`"stale": true` in
+`data.json`). It is taken back by hand or by a search that finds it
+(start up, a listing of `/uncached`).
+
+```sh
+echo 29.0701F8FE6677F4 > /mnt/1wire/status/stale    # mark it
+cat /mnt/1wire/status/stale                         # list them
+echo -29.0701F8FE6677F4 > /mnt/1wire/status/stale   # take it back
+```
+
+A device taken off the bus for good is unplugged: it is dropped at
+once, from the listings and from `data.json` with its names, pins and
+roles. A search that finds it again adds it as a new device.
+
+```sh
+echo 29.0701F8FE6677F4 > /mnt/1wire/settings/unplug
+```
+
+Both accept the ROM without the CRC byte as well (`290701F8FE6677`).
+Plugins get an `ACT_DEV_CHANGE` event with `"state": "stale"`,
+`"running"` or `"unplugged"`.
 
 ## ds2408 watchdog
 

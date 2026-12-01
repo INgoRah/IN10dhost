@@ -71,7 +71,8 @@ void to_json(json& j, const Config& c) {
 	};
 	j["devices"] = json::array();
 	for (const auto& dev : c.devices) {
-		j["devices"].push_back(dev->to_json());
+		if (!dev->removed)
+			j["devices"].push_back(dev->to_json());
 	}
 }
 
@@ -156,7 +157,8 @@ void OwDevices::begin(bool soft)
 	// bus controller is up; safe to start hardware access on every
 	// already-loaded device (init() has already run on all of them)
 	for (auto& dev : cache.devices)
-		dev->begin(ds, soft);
+		if (!dev->removed)
+			dev->begin(ds, soft);
 	// devices are up and usable, see ACT_READY in plugin.h
 	plugins.action(ACT_READY, 0);
 }
@@ -499,6 +501,11 @@ void OwDevices::update_data()
 		try {
 			auto& dev = *it;
 
+			// unplugged: kept, see OwDev::removed, but not looked up
+			if (dev->removed) {
+				++it;
+				continue;
+			}
 			if (find(dev->rom_code)) {
 				logger.warn("duplicated dev " + dev->rom + " with " + std::to_string(dev->rom_code));
 				it = cache.devices.erase(it); // Erase returns the NEXT valid iterator
@@ -527,9 +534,10 @@ void OwDevices::update_device(int bus, string rom) {
 	if (rom.size() == canon.size() && strcasecmp(rom.c_str(), canon.c_str()) != 0)
 		logger.warn(std::format("device {}: CRC wrong, taken as {}", rom, canon));
 	rom = std::move(canon);
-	if (find(rom) != nullptr) {
+	if (OwDev* known = find(rom)) {
 		logger.verbose(std::format("device {} already found", rom));
-		// dev->set_state(DS_RUNNING);
+		// found by a search, so it answers again
+		known->set_stale(false);
 		return;
 	}
 	OwDev* dev = nullptr;
@@ -564,6 +572,28 @@ void OwDevices::update_device(int bus, string rom) {
 	logger.verbose(std::format("adding device {}", dev->rom));
 	add_device(dev);
 	// TODO update the bus cache as well
+}
+
+int OwDevices::set_stale(const string& rom, bool on)
+{
+	OwDev* dev = find(OwDev::canonical_rom(rom));
+
+	if (!dev)
+		return -ENOENT;
+	dev->set_stale(on);
+	return 0;
+}
+
+int OwDevices::unplug(const string& rom)
+{
+	OwDev* dev = find(OwDev::canonical_rom(rom));
+
+	if (!dev)
+		return -ENOENT;
+	dev->unplug();
+	// rebuilds the lookups and the bus lists without it
+	update_data();
+	return 0;
 }
 
 std::vector<OwDev*> OwDevices::list_devices(int bus)
@@ -720,6 +750,8 @@ int OwDevices::poll_time()
 
 	// check all devices for polling
 	for (auto& dev : cache.devices) {
+		if (dev->stale || dev->removed)
+			continue;
 		int next = dev->poll_next();
 		if (next == 0) {
 			logger.verbose(std::format("Device polling {:#x}.{:#x}..", dev->addr[0], dev->addr[1]));
@@ -750,6 +782,8 @@ int OwDevices::dev_poll()
 		save_poll(now);
 	}
 	for (auto& dev : cache.devices) {
+		if (dev->stale || dev->removed)
+			continue;
 		int check = dev->poll_check();
 		if (check == 1) {
 			ds->log_event('4',0);

@@ -3521,3 +3521,158 @@ TEST_F(FsTest, PluginFiles)
 	EXPECT_EQ(fs_ops.read("/example/echo", buf, sizeof(buf), 0, nullptr), -ENOENT);
 	plugins.load(json{ { "example", json::object() } });
 }
+
+static std::vector<std::string> dir_list(const char* dir)
+{
+	std::vector<std::string> seen;
+	auto record = [](void* buf, const char* name, const struct stat*,
+					 off_t, enum fuse_fill_dir_flags) {
+		static_cast<std::vector<std::string>*>(buf)->push_back(name);
+		return 0;
+	};
+	fs_ops.readdir(dir, &seen, record, 0, nullptr, (enum fuse_readdir_flags)0);
+	return seen;
+}
+
+static bool dir_has(const char* dir, const std::string& name)
+{
+	auto seen = dir_list(dir);
+	return std::find(seen.begin(), seen.end(), name) != seen.end();
+}
+
+/* status/stale: a device marked stale is not polled, but stays as it
+   is otherwise; taken back by hand or by a search */
+TEST_F(FsTest, StaleDevice) {
+	const std::string rom = "29.0701F8FE6677F4";
+	const std::string mark = rom + "\n";
+	char buf[256];
+	struct stat st;
+
+	ow.update_device(1, rom);
+	ow.update_data();
+	ow.begin();
+	auto* dev = dynamic_cast<ds2408*>(ow.find(rom));
+	ASSERT_NE(dev, nullptr);
+	plugins.remove("faulty");
+	plugins.load(json{ { "faulty", { { "mode", "record" } } } });
+	EXPECT_EQ(fs_ops.getattr("/status/stale", &st, nullptr), 0);
+
+	EXPECT_EQ(fs_ops.write("/status/stale", mark.c_str(), mark.size(), 0, nullptr), (int)mark.size());
+	EXPECT_TRUE(dev->stale);
+	memset(buf, 0, sizeof(buf));
+	EXPECT_EQ(fs_ops.read("/status/stale", buf, sizeof(buf), 0, nullptr), (int)mark.size());
+	EXPECT_EQ(std::string(buf), mark);
+	json cfg = plugins.config_of("faulty");
+	EXPECT_EQ(cfg["changes"], 1);
+	EXPECT_EQ(cfg["last"]["rom"], rom);
+	EXPECT_EQ(cfg["last"]["state"], "stale");
+	// marking again changes nothing
+	EXPECT_EQ(fs_ops.write("/status/stale", mark.c_str(), mark.size(), 0, nullptr), (int)mark.size());
+	EXPECT_EQ(plugins.config_of("faulty")["changes"], 1);
+
+	// still listed and usable
+	EXPECT_TRUE(dir_has("/", rom));
+	EXPECT_EQ(fs_ops.getattr(("/" + rom + "/BYTE").c_str(), &st, nullptr), 0);
+	EXPECT_EQ(fs_ops.open(("/bus.1/" + rom + "/BYTE").c_str(), nullptr), 0);
+
+	// not polled: due, but left alone
+	dev->poll_interval = 1;
+	dev->last_poll = HrClock::now() - std::chrono::seconds(5);
+	auto before = dev->last_poll;
+	ow.dev_poll();
+	EXPECT_EQ(dev->last_poll, before);
+
+	// kept in the config, and loaded as such
+	json j = dev->to_json();
+	EXPECT_EQ(j.value("stale", false), true);
+	ds2408 loaded;
+	loaded.from_json(j);
+	EXPECT_TRUE(loaded.stale);
+
+	// taken back by hand, also without the CRC byte: polled again
+	const std::string back = "-290701F8FE6677";
+	EXPECT_EQ(fs_ops.write("/status/stale", back.c_str(), back.size(), 0, nullptr), (int)back.size());
+	EXPECT_FALSE(dev->stale);
+	EXPECT_EQ(plugins.config_of("faulty")["last"]["state"], "running");
+	EXPECT_FALSE(dev->to_json().contains("stale"));
+	ow.dev_poll();
+	EXPECT_NE(dev->last_poll, before);
+	dev->poll_interval = 0;
+	memset(buf, 0, sizeof(buf));
+	EXPECT_EQ(fs_ops.read("/status/stale", buf, sizeof(buf), 0, nullptr), 0);
+
+	// a search that finds it takes it back - the simulated bus has it
+	EXPECT_EQ(fs_ops.write("/status/stale", mark.c_str(), mark.size(), 0, nullptr), (int)mark.size());
+	EXPECT_TRUE(dir_has("/uncached", rom));
+	EXPECT_FALSE(dev->stale);
+
+	// bad input
+	for (const char* bad : { "", "-", "abc", "29.07" })
+		EXPECT_EQ(fs_ops.write("/status/stale", bad, strlen(bad), 0, nullptr), -EINVAL) << bad;
+	EXPECT_EQ(fs_ops.write("/status/stale", "29.0101010101010101", 19, 0, nullptr), -ENOENT);
+
+	plugins.remove("faulty");
+}
+
+/* settings/unplug: the device is dropped, also from the config; a
+   search adds it again as a new one */
+TEST_F(FsTest, UnplugDevice) {
+	const std::string rom = "29.0701F8FE6677F4";
+	const std::string unplug = rom + "\n";
+	const std::string other = "29.0200FDFF6677F8";
+	struct stat st;
+
+	ow.update_device(1, rom);
+	ow.update_device(0, other);
+	ow.update_data();
+	ow.begin();
+	OwDev* dev = ow.find(rom);
+	ASSERT_NE(dev, nullptr);
+	fs_ops.write(("/" + rom + "/name").c_str(), "hallway", 7, 0, nullptr);
+	plugins.remove("faulty");
+	plugins.load(json{ { "faulty", { { "mode", "record" } } } });
+	EXPECT_EQ(fs_ops.getattr("/settings/unplug", &st, nullptr), 0);
+
+	EXPECT_EQ(fs_ops.write("/settings/unplug", unplug.c_str(), unplug.size(), 0, nullptr), (int)unplug.size());
+	EXPECT_TRUE(dev->removed);
+	EXPECT_EQ(ow.find(rom), nullptr);
+	EXPECT_FALSE(dir_has("/", rom));
+	EXPECT_FALSE(dir_has("/bus.1", rom));
+	EXPECT_TRUE(dir_has("/", other));
+	EXPECT_EQ(fs_ops.getattr(("/" + rom + "/BYTE").c_str(), &st, nullptr), -ENOENT);
+	json cfg = plugins.config_of("faulty");
+	EXPECT_EQ(cfg["last"]["rom"], rom);
+	EXPECT_EQ(cfg["last"]["state"], "unplugged");
+	// gone from the config
+	{
+		namespace fsys = std::filesystem;
+		fsys::path file = fsys::temp_directory_path() / "in10dfs_unplug_test.json";
+		ASSERT_EQ(ow.save(file.string()), 0);
+		std::ifstream in(file);
+		json j = json::parse(in);
+		bool has_other = false;
+		for (const auto& d : j["devices"]) {
+			EXPECT_NE(d["rom"], rom);
+			has_other |= d["rom"] == other;
+		}
+		EXPECT_TRUE(has_other);
+		fsys::remove(file);
+	}
+	// a second time it is unknown
+	EXPECT_EQ(fs_ops.write("/settings/unplug", unplug.c_str(), unplug.size(), 0, nullptr), -ENOENT);
+
+	// found again by a search: a new device, without the old config
+	EXPECT_TRUE(dir_has("/uncached", rom));
+	OwDev* again = ow.find(rom);
+	ASSERT_NE(again, nullptr);
+	EXPECT_NE(again, dev);
+	EXPECT_FALSE(again->removed);
+	EXPECT_EQ(again->name, "");
+	EXPECT_TRUE(dir_has("/", rom));
+
+	// bad input
+	for (const char* bad : { "", "-" , "abc", "-29.0701F8FE6677F4" })
+		EXPECT_EQ(fs_ops.write("/settings/unplug", bad, strlen(bad), 0, nullptr), -EINVAL) << bad;
+
+	plugins.remove("faulty");
+}
