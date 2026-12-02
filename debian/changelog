@@ -1,3 +1,9 @@
+in10dfs (0.7.3) trixie; urgency=medium
+
+  * Support manually marking devices as stale or unplugged
+
+ -- INgo Rah <INgo.Rah@gmx.net>  Wed, 01 Dec 2026 11:55:00 +0000
+
 in10dfs (0.7.2) trixie; urgency=medium
 
   * Add config options to plugins and scripts in json and on fs

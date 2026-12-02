@@ -95,6 +95,20 @@ class OwDev : IFs, public IDev {
 		// under /alarm until cleared - see ds2408::w_latched(). Atomic
 		// as /alarm is listed without taking the device lock.
 		std::atomic<bool> alarm{false};
+		/* marked unreliable by hand (status/stale): not polled, all
+		   else as before. Kept in the config. A search that finds it
+		   clears it. Atomic as the poll checks it without the lock. */
+		std::atomic<bool> stale{false};
+		/* taken off the bus (settings/unplug): gone from the lookups,
+		   the listings and the config. The object itself lives on
+		   until the exit, a pointer to it may still be held. */
+		std::atomic<bool> removed{false};
+		/* marks it stale or not, logs it and tells the plugins
+		   (ACT_DEV_CHANGE, "state": "stale" or "running"). False when
+		   it already was so. */
+		bool set_stale(bool on);
+		// marks it removed, logs it and tells the plugins ("unplugged")
+		void unplug();
 
 		/* Scoped device lock, see dev_mtx. Sends the queued change
 		   events when the outermost one goes out of scope. */

@@ -100,6 +100,13 @@ class OwDevices : public IDevices
 		void search(bool mode);
 
 		void update_device(int bus, string rom);
+		/* Marks the device stale or not, see OwDev::stale. -ENOENT for
+		   an unknown one. */
+		int set_stale(const string& rom, bool on);
+		/* Drops the device from the lookups, the listings and the
+		   config, see OwDev::removed. A search that finds it again
+		   adds it as a new one. -ENOENT for an unknown one. */
+		int unplug(const string& rom);
 		void add_device(OwDev* dev);
 		void update_data();
 		/** Returns the minimun time in ms for the next poll action

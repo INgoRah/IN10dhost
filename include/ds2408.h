@@ -135,6 +135,7 @@ class ds2408 : public OwDev, public IDS2408 {
 		// taken before the simulated good read above
 		std::vector<std::array<uint8_t, 10>> sim_reads;
 		FRIEND_TEST(FsTest, Ds2408Watchdog);
+		FRIEND_TEST(FsTest, StaleDevice);
 		FRIEND_TEST(FsTest, Ds2408PowerOn);
 		FRIEND_TEST(PluginsTest, JsEngineDs2408Calls);
 		FRIEND_TEST(FsTest, Ds2408RegReadCrc);

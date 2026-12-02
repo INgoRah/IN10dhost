@@ -1,4 +1,5 @@
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -102,7 +103,7 @@ OwDev::OwDev(std::string rom)
 json OwDev::to_json() const
 {
 	auto lk = lock();
-	return json{
+	json j{
 		{"type", type},
 		{"bus", bus},
 		{"rom", rom},
@@ -110,6 +111,9 @@ json OwDev::to_json() const
 		{"name", name},
 		{"poll", poll_interval},
 	};
+	if (stale)
+		j["stale"] = true;
+	return j;
 }
 
 void OwDev::from_json(const json& j)
@@ -122,6 +126,7 @@ void OwDev::from_json(const json& j)
 	j.at("type").get_to(type);
 	if (j.contains("poll"))
 		j.at("poll").get_to(poll_interval);
+	stale = j.value("stale", false);
 }
 
 // Dow-CRC using polynomial X^8 + X^5 + X^4 + X^0
@@ -208,6 +213,38 @@ void OwDev::begin(DS2482 *ds, bool soft)
 	begin(soft);
 	state = DS_RUNNING;
 };
+
+bool OwDev::set_stale(bool on)
+{
+	auto lk = lock();
+	if (stale.exchange(on) == on)
+		return false;
+	if (on)
+		logger.warn(std::format("{} on bus {} is stale, not polled", rom, bus));
+	else
+		logger.info(std::format("{} on bus {} is no longer stale", rom, bus));
+	// sent once the device is unlocked, see notify_change()
+	notify_change(json{
+		{"bus", bus},
+		{"type", type},
+		{"rom", rom},
+		{"state", on ? "stale" : "running"}
+	});
+	return true;
+}
+
+void OwDev::unplug()
+{
+	auto lk = lock();
+	removed = true;
+	logger.info(std::format("{} on bus {} is unplugged", rom, bus));
+	notify_change(json{
+		{"bus", bus},
+		{"type", type},
+		{"rom", rom},
+		{"state", "unplugged"}
+	});
+}
 
 // "Is it due" query: -1 no polling configured, 0 not due yet, 1 due
 // now. When due, also advances last_poll to schedule the next poll -
