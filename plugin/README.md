@@ -101,6 +101,7 @@ Available to scripts:
 | --- | --- |
 | `ow.config(key[, default])` | a setting of this script, see [script options](#script-options); without arguments all of them as an object |
 | `ow.log(msg)` | write to the daemon log |
+| `ow.event(msg)` | write an event line, `"<kind> key=value ..."`, e.g. `ow.event("presence count=2")` - see [events](../ReadMe.md#events) |
 | `ow.pio_set(rom, byte)` | write all ds2408 PIOs at once (raw output latch byte) |
 | `ow.pin_switch(rom, pin, state[, level])` | switch one ds2408 pin; `state` is `ow.ON`, `ow.OFF` or `ow.TOGGLE`, `level` is used by a PWM pin |
 | `ow.level_set(rom, pin, level)` | set a ds2408 PWM pin to `level` 0..255, 0 is off |

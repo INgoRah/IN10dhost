@@ -13,6 +13,11 @@ enum class LogLevel {
     VERBOSE = 8,
     DEBUG = 7,
     INFO = 6,
+    /* what happened in the house (a button, motion, a light switched,
+       a temperature), for a history of it: one line each, "<kind>
+       key=value ...", see Logger::kv(). syslog's notice: between
+       warnings and info, so level 5 shows them without the info. */
+    EVENT = 5,
     WARN = 4,
     ERROR = 3,
     NONE = 0
@@ -27,6 +32,8 @@ public:
     virtual void verbose(const std::string& msg) = 0;
     virtual void error(const std::string& msg) = 0;
     virtual void warn(const std::string& msg) = 0;
+    // last, so the slots before stay where plugins built before expect them
+    virtual void event(const std::string& msg) = 0;
 };
 
 #define STATIC
@@ -40,6 +47,11 @@ public:
     STATIC void info(const std::string& msg) { log(LogLevel::INFO, msg);}
     STATIC void warn(const std::string& msg) { log(LogLevel::WARN, msg);}
     STATIC void error(const std::string& msg) { log(LogLevel::ERROR, msg);}
+    STATIC void event(const std::string& msg) { log(LogLevel::EVENT, msg);}
+    /* " key=value" for an event line; the value in double quotes when
+       it is empty or has a blank, a quote or a '=' (a quote in it as
+       \") */
+    static std::string kv(const std::string& key, const std::string& val);
 
 	/* Every warning and error since the start, whatever the log level
 	   shows, and the last one of each with the time it happened - for

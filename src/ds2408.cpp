@@ -1052,6 +1052,13 @@ uint8_t ds2408::pio_set(uint8_t pio)
 				{"role", pin_role_str(pins[i].role)},
 				{"room", pins[i].room}
 			});
+			logger.event("output" +
+				Logger::kv("role", pin_role_str(pins[i].role)) +
+				Logger::kv("room", pins[i].room) +
+				Logger::kv("name", pin_label(i)) +
+				Logger::kv("dev", display_name()) +
+				Logger::kv("pin", std::to_string(i)) +
+				Logger::kv("on", pin_is_on(i) ? "1" : "0"));
 		}
 		// sent once the device is unlocked, see OwDev::notify_change()
 		notify_change(json{

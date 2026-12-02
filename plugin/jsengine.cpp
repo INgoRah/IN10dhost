@@ -191,6 +191,23 @@ private:
 		return JS_UNDEFINED;
 	}
 
+	/* ow.event("presence count=2"): an event line (Logger::event()),
+	   "<kind> key=value ..." as the host writes them */
+	static JSValue js_event(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+	{
+		JsEngine* self = engine_of(ctx);
+
+		if (argc < 1 || self == nullptr || self->logger == nullptr)
+			return JS_UNDEFINED;
+		const char* msg = JS_ToCString(ctx, argv[0]);
+		if (msg == nullptr)
+			return JS_EXCEPTION;
+		self->logger->event(msg);
+		JS_FreeCString(ctx, msg);
+
+		return JS_UNDEFINED;
+	}
+
 	static JSValue js_pio_set(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 	{
 		int32_t pio = 0;
@@ -647,6 +664,8 @@ private:
 
 		JS_SetPropertyStr(ctx, owobj, "log",
 			JS_NewCFunction(ctx, js_log, "log", 1));
+		JS_SetPropertyStr(ctx, owobj, "event",
+			JS_NewCFunction(ctx, js_event, "event", 1));
 		JS_SetPropertyStr(ctx, owobj, "pio_set",
 			JS_NewCFunction(ctx, js_pio_set, "pio_set", 2));
 		JS_SetPropertyStr(ctx, owobj, "pin_switch",

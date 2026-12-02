@@ -112,8 +112,25 @@ TEST(main, Logging)
 	EXPECT_EQ(logger.levelToString(LogLevel::INFO), "INFO");
 	EXPECT_EQ(logger.levelToString(LogLevel::WARN), "WARN");
 	EXPECT_EQ(logger.levelToString(LogLevel::ERROR), "ERROR");
+	EXPECT_EQ(logger.levelToString(LogLevel::EVENT), "EVENT");
 	EXPECT_EQ(logger.levelToString(LogLevel::NONE), "UNKNOWN");
 #endif
+	EXPECT_EQ(Logger::kv("room", "Hall"), " room=Hall");
+	EXPECT_EQ(Logger::kv("room", ""), " room=\"\"");
+	EXPECT_EQ(Logger::kv("room", "Living room"), " room=\"Living room\"");
+	EXPECT_EQ(Logger::kv("name", "a\"b=c"), " name=\"a\\\"b=c\"");
+	// EVENT: shown from level 5 on, below the warnings
+	logger.set_level(LogLevel::EVENT);
+	testing::internal::CaptureStdout();
+	logger.event("test event");
+	logger.info("test info");
+	logger.set_level(LogLevel::WARN);
+	logger.event("hidden event");
+	std::string out = testing::internal::GetCapturedStdout();
+	logger.set_level(lvl);
+	EXPECT_NE(out.find("test event"), std::string::npos) << out;
+	EXPECT_EQ(out.find("test info"), std::string::npos) << out;
+	EXPECT_EQ(out.find("hidden event"), std::string::npos) << out;
 }
 
 int main(int argc, char* argv[])

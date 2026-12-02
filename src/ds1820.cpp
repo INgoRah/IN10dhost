@@ -332,10 +332,30 @@ void ds1820::reading()
 	float old = temp;
 
 	temp_read(1);
-	if (temp_ok)
+	if (temp_ok) {
 		poll_adapt(temp);
+		temp_event(HrClock::now());
+	}
 	if (temp != old)
 		logger.info (std::format("{} temp={} °, hum={} %", rom, temp, hum));
+}
+
+/* "temp dev=Office val=21.44" */
+void ds1820::temp_event(HrClock::time_point now)
+{
+	auto lk = lock();
+	if (ev_temp) {
+		auto secs = std::chrono::duration_cast<std::chrono::seconds>(now - ev_time).count();
+		if (secs < DS1820_EVENT_MIN_S)
+			return;
+		if (std::fabs(temp - *ev_temp) < DS1820_EVENT_DELTA && secs < DS1820_EVENT_MAX_S)
+			return;
+	}
+	ev_temp = temp;
+	ev_time = now;
+	logger.event("temp" +
+		Logger::kv("dev", display_name()) +
+		Logger::kv("val", std::format("{:.2f}", temp)));
 }
 
 // An alarm: TH/TL, on an owSlave also each change of the value (its
