@@ -1,3 +1,13 @@
+in10dfs (0.8.0) trixie; urgency=medium
+
+  * Add web plugin: responsive page per room to switch lights and heating
+  * Add HTTPS to the web plugin, local CA script and CA download page
+  * Add weather.js: Open-Meteo min/max, rain and sun, shown on the page
+  * Add ow.http_get() and adding/removing scripts at runtime to jsengine
+  * Add rooms for sensors and JSON config writes for plugins
+
+  -- INgo Rah <INgo.Rah@gmx.net>  Wed, 03 Dec 2026 11:52:00 +0000
+
 in10dfs (0.7.3) trixie; urgency=medium
 
   * Support manually marking devices as stale or unplugged
