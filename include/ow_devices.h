@@ -143,6 +143,7 @@ class OwDevices : public IDevices
 		std::vector<OwDev*> list_devices(int bus);
 		// IDevices: the pins with a role across all buses
 		std::vector<PinInfo> pins(PinRole role = PinRole::none) override;
+		std::vector<TempInfo> temps() override;
 		int role_switch(PinRole role, bool on) override;
 		void dark_set(bool dark, const std::string& room = "") override;
 		void dark_clear(const std::string& room) override;

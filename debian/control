@@ -12,6 +12,7 @@ Build-Depends:
  nlohmann-json3-dev,
  libqjs-dev,
  libcurl4-openssl-dev,
+ libssl-dev,
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
 

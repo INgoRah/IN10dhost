@@ -323,6 +323,41 @@ int Plugins::option_set(const string& name, const std::vector<string>& path,
 	return -EINVAL;
 }
 
+int Plugins::option_remove(const string& name, const std::vector<string>& path)
+{
+	std::lock_guard<std::recursive_mutex> lock(mtx);
+
+	for (auto p : plugins) {
+		if (p->name != name)
+			continue;
+		try {
+			return p->option_remove(path);
+		}
+		catch (...) {
+			logger.warn(std::format("plugin {} remove refused", name));
+		}
+		return -EINVAL;
+	}
+	return -ENOENT;
+}
+
+int Plugins::config_replace(const string& name, const string& text)
+{
+	std::lock_guard<std::recursive_mutex> lock(mtx);
+	json j = json::parse(text, nullptr, false);
+
+	if (!j.is_object())
+		return -EINVAL;
+	for (auto p : plugins) {
+		if (p->name != name)
+			continue;
+		logger.info(std::format("plugin {}: new config", name));
+		apply_config(p, j);
+		return 0;
+	}
+	return -ENOENT;
+}
+
 int Plugins::add(const string& name)
 {
 	std::lock_guard<std::recursive_mutex> lock(mtx);

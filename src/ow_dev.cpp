@@ -20,6 +20,7 @@ static struct filetype generic[] = {
 	{ "name", 1 },
 	{ "info", 1 },
 	{ "poll", 5 },
+	{ "room", 1 },
 };
 
 OwDev::DevLock::DevLock(const OwDev& d) : dev(d)
@@ -111,6 +112,8 @@ json OwDev::to_json() const
 		{"name", name},
 		{"poll", poll_interval},
 	};
+	if (!room.empty())
+		j["room"] = room;
 	if (stale)
 		j["stale"] = true;
 	return j;
@@ -126,6 +129,7 @@ void OwDev::from_json(const json& j)
 	j.at("type").get_to(type);
 	if (j.contains("poll"))
 		j.at("poll").get_to(poll_interval);
+	room = room_parse(j.value("room", "")).value_or("");
 	stale = j.value("stale", false);
 }
 
@@ -299,6 +303,8 @@ int OwDev::fs_attr(std::string& path) const
 		if (path.find(s.name) != std::string::npos) {
 			if (strcmp(s.name, "name") == 0)
 				return display_name().length();
+			if (strcmp(s.name, "room") == 0)
+				return room.length() + 1;
 			return s.suglen;
 		}
 	}
@@ -330,6 +336,10 @@ int OwDev::fs_read(string& path, char* buf, size_t size, bool uncached)
 	auto lk = lock();
 	(void)uncached;
 
+	if (path == "room") {
+		std::snprintf(buf, size, "%s\n", room.c_str());
+		return std::strlen(buf);
+	}
 	if (path.find("name") != string::npos) {
 		// the rom while no name was given
 		std::snprintf(buf, size, "%s", display_name().c_str());
@@ -350,6 +360,16 @@ int OwDev::fs_read(string& path, char* buf, size_t size, bool uncached)
 int OwDev::fs_write(string& path, const char* buf, size_t size)
 {
 	auto lk = lock();
+	if (path == "room") {
+		std::string v(buf, size);
+		while (!v.empty() && std::isspace((unsigned char)v.back()))
+			v.pop_back();
+		auto r = room_parse(v);
+		if (!r)
+			return -EINVAL;
+		room = *r;
+		return size;
+	}
 	if (path.find("name") != string::npos) {
 		name.assign(buf, size - 1); // Exclude \n terminator
 	}
