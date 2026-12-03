@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1f2933">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="in10d">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>IN10d</title>
+<style>
+:root {
+	--bg: #f3f4f6; --card: #fff; --fg: #1f2933; --muted: #6b7280;
+	--line: #e5e7eb; --on: #f59e0b; --heat: #ef4444; --ok: #10b981;
+}
+@media (prefers-color-scheme: dark) {
+	:root { --bg: #111827; --card: #1f2933; --fg: #f3f4f6; --muted: #9ca3af; --line: #374151; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: .75rem;
+	padding: .75rem 1rem; background: var(--card); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 1.1rem; margin: 0; flex: 1; }
+#conn { width: .6rem; height: .6rem; border-radius: 50%; background: var(--muted); }
+#conn.live { background: var(--ok); }
+header button { font: inherit; padding: .4rem .8rem; border-radius: .5rem; border: 1px solid var(--line);
+	background: var(--bg); color: var(--fg); cursor: pointer; }
+main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); }
+.room { background: var(--card); border-radius: .75rem; padding: 1rem; border: 1px solid var(--line); }
+.room h2 { display: flex; align-items: baseline; margin: 0 0 .5rem; font-size: 1.05rem; text-transform: capitalize; }
+.room h2 .t { margin-left: auto; font-size: 1.6rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.row { display: flex; align-items: center; gap: .6rem; padding: .45rem 0; border-top: 1px solid var(--line); }
+.row .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .v { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ic { width: 1.4rem; text-align: center; opacity: .35; }
+.on .ic { opacity: 1; }
+.sw { position: relative; width: 3rem; height: 1.7rem; border-radius: 1rem; border: 0; padding: 0;
+	background: var(--line); cursor: pointer; transition: background .15s; flex: none; }
+.sw::after { content: ""; position: absolute; top: .2rem; left: .2rem; width: 1.3rem; height: 1.3rem;
+	border-radius: 50%; background: #fff; transition: left .15s; box-shadow: 0 1px 2px #0004; }
+.on .sw { background: var(--on); }
+.on.heating .sw { background: var(--heat); }
+.on .sw::after { left: 1.5rem; }
+.sw:disabled { opacity: .5; }
+.dot { width: .7rem; height: .7rem; border-radius: 50%; background: var(--line); flex: none; }
+.on .dot { background: var(--on); }
+.stale { opacity: .5; }
+#err { display: none; margin: 1rem; padding: .75rem 1rem; border-radius: .5rem; background: var(--heat); color: #fff; }
+.empty { color: var(--muted); padding: 2rem 1rem; }
+.weather .now { display: flex; align-items: center; gap: .75rem; margin: .25rem 0 .75rem; }
+.weather .sky { font-size: 2.6rem; line-height: 1; }
+.weather .temp { font-size: 2.4rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.weather .mm { color: var(--muted); font-variant-numeric: tabular-nums; }
+.weather .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: .5rem; text-align: center; }
+.weather .grid div { padding: .4rem 0; border-top: 1px solid var(--line); }
+.weather .grid b { display: block; font-variant-numeric: tabular-nums; }
+.weather .grid small { color: var(--muted); font-size: .8rem; }
+.weather .when { margin-left: auto; color: var(--muted); font-size: .8rem; font-weight: normal; }
+</style>
+</head>
+<body>
+<header>
+	<span id="conn" title="connection"></span>
+	<h1>in10d</h1>
+	<button id="alloff" type="button">All lights off</button>
+</header>
+<div id="err"></div>
+<main id="rooms"><p class="empty">Loading…</p></main>
+<script>
+"use strict";
+const ICON = { light: "💡", heating: "🔥", socket: "🔌", fan: "🌀", blind: "🪟",
+	motion: "🏃", contact: "🚪", button: "🔘" };
+const $rooms = document.getElementById("rooms");
+const $conn = document.getElementById("conn");
+const $err = document.getElementById("err");
+
+function el(tag, cls, text) {
+	const e = document.createElement(tag);
+	if (cls) e.className = cls;
+	if (text !== undefined) e.textContent = text;
+	return e;
+}
+
+function fmtTemp(t) {
+	return t === null || t === undefined ? "–" : t.toFixed(1) + " °C";
+}
+
+function showError(msg) {
+	$err.textContent = msg;
+	$err.style.display = msg ? "block" : "none";
+}
+
+async function post(path, body) {
+	try {
+		const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body) });
+		if (!r.ok) throw new Error(r.status + " " + r.statusText);
+		showError("");
+	} catch (e) {
+		showError("Switching failed: " + e.message);
+		refresh();
+		return;
+	}
+	if (!live) refresh();
+}
+
+function outputRow(o) {
+	const row = el("div", "row " + o.role + (o.on ? " on" : ""));
+	row.append(el("span", "ic", ICON[o.role] || "•"), el("span", "n", o.name));
+	const sw = el("button", "sw");
+	sw.type = "button";
+	sw.setAttribute("role", "switch");
+	sw.setAttribute("aria-checked", o.on);
+	sw.setAttribute("aria-label", o.name);
+	sw.onclick = () => {
+		sw.disabled = true;
+		row.classList.toggle("on");
+		post("/api/pin", { rom: o.rom, pin: o.pin, on: !o.on });
+	};
+	row.append(sw);
+	return row;
+}
+
+function inputRow(i) {
+	const row = el("div", "row " + i.role + (i.on ? " on" : ""));
+	row.append(el("span", "ic", ICON[i.role] || "•"), el("span", "n", i.name), el("span", "dot"));
+	return row;
+}
+
+function tempRow(t) {
+	const row = el("div", "row" + (t.stale ? " stale" : ""));
+	row.append(el("span", "ic on", "🌡"), el("span", "n", t.name), el("span", "v", fmtTemp(t.temp)));
+	return row;
+}
+
+// outputs by role: lights first, then heating, then the rest
+const ORDER = ["light", "heating", "blind", "fan", "socket"];
+const byRole = (a, b) => ORDER.indexOf(a.role) - ORDER.indexOf(b.role) || a.name.localeCompare(b.name);
+
+function num(v, unit) {
+	return v === null || v === undefined ? "–" : v + unit;
+}
+
+// the sky from today's rain and sunshine
+function sky(w) {
+	if (w.rain_prob >= 50 || w.rain >= 1) return "🌧️";
+	if (w.sun >= 50) return "☀️";
+	if (w.sun >= 20) return "⛅";
+	return "☁️";
+}
+
+function weatherCard(w) {
+	const card = el("section", "room weather");
+	const h = el("h2", null, "Weather");
+	if (w.fetched) h.append(el("span", "when", "updated " + w.fetched));
+	card.append(h);
+	const now = el("div", "now");
+	now.append(el("span", "sky", sky(w)), el("span", "temp", fmtTemp(w.temp)),
+		el("span", "mm", "↓ " + fmtTemp(w.tmin) + "  ↑ " + fmtTemp(w.tmax)));
+	card.append(now);
+	const grid = el("div", "grid");
+	for (const [label, v] of [["rain", num(w.rain, " mm")], ["chance", num(w.rain_prob, " %")],
+			["sun", num(w.sun, " %")]]) {
+		const c = el("div");
+		c.append(el("b", null, v), el("small", null, label));
+		grid.append(c);
+	}
+	card.append(grid);
+	return card;
+}
+
+function render(state) {
+	$rooms.replaceChildren();
+	if (state.weather) $rooms.append(weatherCard(state.weather));
+	if (!state.rooms.length) {
+		$rooms.append(el("p", "empty", "No pins with a role and no sensors yet."));
+		return;
+	}
+	for (const r of state.rooms) {
+		const card = el("section", "room");
+		const h = el("h2", null, r.name || "Other");
+		// one sensor in a room is the room's temperature
+		if (r.temps.length === 1) h.append(el("span", "t", fmtTemp(r.temps[0].temp)));
+		card.append(h);
+		r.outputs.sort(byRole).forEach(o => card.append(outputRow(o)));
+		r.inputs.forEach(i => card.append(inputRow(i)));
+		if (r.temps.length > 1) r.temps.forEach(t => card.append(tempRow(t)));
+		$rooms.append(card);
+	}
+}
+
+async function refresh() {
+	try {
+		const r = await fetch("/api/state");
+		render(await r.json());
+	} catch (e) {
+		showError("No connection: " + e.message);
+	}
+}
+
+// live updates; without them (an old browser, a proxy) poll
+let live = false;
+function connect() {
+	// at once, and every few seconds while there are no live updates
+	refresh();
+	setInterval(() => { if (!live) refresh(); }, 5000);
+	if (!window.EventSource) return;
+	const es = new EventSource("/api/events");
+	es.onopen = () => { live = true; $conn.classList.add("live"); showError(""); };
+	es.onmessage = ev => render(JSON.parse(ev.data));
+	es.onerror = () => { live = false; $conn.classList.remove("live"); };
+}
+
+document.getElementById("alloff").onclick = () => post("/api/role", { role: "light", on: false });
+connect();
+</script>
+</body>
+</html>

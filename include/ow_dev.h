@@ -88,6 +88,10 @@ class OwDev : IFs, public IDev {
 		uint64_t rom_code = 0;
 		string type;
 		string name;
+		/* the room the device itself is in, for a sensor (a pin of a
+		   ds2408 has a room of its own, see Pin::room). Same rules as a
+		   pin's room, see room_parse(); empty for none. */
+		string room;
 		uint8_t addr[8] = {};
 		int id = 0;
 		int bus = 0;

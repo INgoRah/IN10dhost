@@ -92,6 +92,14 @@ class Plugins : public IPluginFiles {
 		   0 or a negative errno, -ENOENT also when not loaded. */
 		int option_set(const string& name, const std::vector<string>& path,
 			const string& text, bool create = false);
+		/* An rmdir or rm below the plugin, see
+		   Plugin::option_remove(); -ENOENT when not loaded */
+		int option_remove(const string& name, const std::vector<string>& path);
+		/* Replaces the whole config of a loaded plugin with text, a
+		   JSON object, as if it came from data.json: what a JSON write
+		   to settings/plugins/<name>/config does. -EINVAL when text is
+		   not an object, -ENOENT when not loaded. */
+		int config_replace(const string& name, const string& text);
 		/* Builds an ActionEvent and hands it to every loaded plugin.
 		   data, when given, must stay alive for the duration of the
 		   call - plugins are not allowed to retain it. */
@@ -109,6 +117,6 @@ class Plugins : public IPluginFiles {
 		std::vector<string> file_dir(const string& dir);
 		/* hand a read or write to the plugin that added path; -ENOENT
 		   when none did */
-		int file_read(const string& path, char* buf, size_t size);
+		int file_read(const string& path, char* buf, size_t size) override;
 		int file_write(const string& path, const char* buf, size_t size) override;
 };

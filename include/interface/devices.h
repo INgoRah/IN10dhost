@@ -25,6 +25,21 @@ struct PinInfo : Pin {
 	bool on = false;
 };
 
+/* A temperature sensor, see IDevices::temps(). A copy of what the last
+   poll read, no bus access. */
+struct TempInfo {
+	std::string rom;
+	/* what it is shown as, the rom while it has no name */
+	std::string name;
+	/* the device's own room, empty for none */
+	std::string room;
+	float temp = 0;
+	/* the last reading was good; temp means nothing while false */
+	bool ok = false;
+	/* not polled, see status/stale */
+	bool stale = false;
+};
+
 class IDevices {
 public:
 	virtual ~IDevices() {};
@@ -43,4 +58,6 @@ public:
 	virtual void dark_clear(const std::string& room) = 0;
 	/* the flag in effect, for a room its own or else the astro flag */
 	virtual bool is_dark(const std::string& room) = 0;
+	/* every temperature sensor with its last reading */
+	virtual std::vector<TempInfo> temps() = 0;
 };

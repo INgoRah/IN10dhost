@@ -97,6 +97,10 @@ class ds1820 : public OwDev, public IDS1820 {
 		void from_json(const json& j) override;
 		json to_json() const override;
 
+		/* the last reading, without bus access: false while there is
+		   no good one */
+		bool temp_get(float& t) const { auto lk = lock(); t = temp; return temp_ok; }
+
 		// IDS1820
 		float temp_read(const uint8_t flag);
 		int cfg_read();
