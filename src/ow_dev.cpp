@@ -364,7 +364,7 @@ int OwDev::fs_write(string& path, const char* buf, size_t size)
 		std::string v(buf, size);
 		while (!v.empty() && std::isspace((unsigned char)v.back()))
 			v.pop_back();
-		auto r = room_parse(v);
+		auto r = room_parse(std::move(v));
 		if (!r)
 			return -EINVAL;
 		room = *r;

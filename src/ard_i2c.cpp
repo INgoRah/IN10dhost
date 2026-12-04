@@ -7,6 +7,8 @@
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cerrno>
 #include <cstring>
 #include <iostream>
@@ -570,6 +572,21 @@ int Ard_i2c::w_mode(const char* buf, size_t size, int)
 	} catch (const std::out_of_range&) {
 		return -EINVAL;
 	}
+}
+
+bool Ard_i2c::meter_get(int& w, int& total) const
+{
+	auto lk = lock();
+
+	total = power_total;
+	w = 0;
+	if (last_imp == HrClock::time_point{})
+		return false;
+	double since = std::chrono::duration<double>(HrClock::now() - last_imp).count();
+	// 500 impulses per kWh: 2 Wh each
+	int cap = since > 0 ? (int)std::lround(2.0 * 3600 / since) : power;
+	w = std::min(power, cap);
+	return true;
 }
 
 int Ard_i2c::r_power(char* buf, size_t, bool, int)

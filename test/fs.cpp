@@ -3663,7 +3663,7 @@ TEST_F(FsTest, StaleDevice) {
 	ow.dev_poll();
 	EXPECT_NE(dev->last_poll, before);
 	dev->poll_interval = 0;
-	memset(buf, 0, sizeof(buf));
+	// nothing stale left: an empty file
 	EXPECT_EQ(fs_ops.read("/status/stale", buf, sizeof(buf), 0, nullptr), 0);
 
 	// a search that finds it takes it back - the simulated bus has it

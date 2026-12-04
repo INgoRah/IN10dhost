@@ -9,10 +9,12 @@
  * request per connection, enough for a handful of browsers at home.
  *
  *   GET  /                 the page, files from "root"
- *   GET  /api/state        rooms, outputs, inputs and temperatures, and the
- *                          weather when weather.js runs (status/weather)
+ *   GET  /api/state        rooms, outputs, inputs, temperatures and humidity,
+ *                          the power meters, and the weather when weather.js
+ *                          runs (status/weather)
  *   GET  /api/events       the same as server-sent events, on every change
- *   POST /api/pin          {"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}
+ *   POST /api/pin          {"rom": "29.0701F8FE6677F4", "pin": 2, "on": true},
+ *                          a PWM output also {"rom", "pin", "level": 0..100}
  *   POST /api/role         {"role": "light", "on": false}
  *
  * Config (plugins/web in in10d.json), all optional:
@@ -283,6 +285,10 @@ private:
 				{ "name", p.name },
 				{ "on", p.on },
 			};
+			if (p.pwm) {
+				o["pwm"] = true;
+				o["level"] = p.level;
+			}
 			if (p.output && is_output_role(p.role))
 				rooms[p.room].outputs.push_back(std::move(o));
 			else
@@ -290,6 +296,8 @@ private:
 		}
 		for (const auto& t : devices->temps()) {
 			json o{ { "rom", t.rom }, { "name", t.name }, { "stale", t.stale } };
+
+			o["hum"] = t.hum >= 0 ? json(t.hum) : json(nullptr);
 
 			if (t.ok)
 				last_temp[t.rom] = t.temp;
@@ -314,7 +322,12 @@ private:
 			out.push_back({ { "name", "" }, { "outputs", r.outputs },
 				{ "inputs", r.inputs }, { "temps", r.temps } });
 		}
-		json state{ { "rooms", out } };
+		json meters = json::array();
+		for (const auto& m : devices->meters())
+			meters.push_back({ { "rom", m.rom }, { "name", m.name },
+				{ "power", m.seen ? json(m.power) : json(nullptr) }, { "total", m.total } });
+
+		json state{ { "rooms", out }, { "meters", meters } };
 		std::lock_guard<std::mutex> lk(wx_mtx);
 		state["weather"] = weather;
 		return state;
@@ -448,8 +461,13 @@ private:
 		std::string rom;
 		int pin = -1;
 		bool on = false;
+		int level = -1;
 
-		if (!get(j, "rom", rom) || !get(j, "pin", pin) || !get(j, "on", on))
+		// on/off, or for a PWM output a level instead
+		bool by_level = get(j, "level", level);
+		if (!get(j, "rom", rom) || !get(j, "pin", pin) || (!by_level && !get(j, "on", on)))
+			return error(400, "Bad Request");
+		if (by_level && (level < 0 || level > 100))
 			return error(400, "Bad Request");
 
 		for (const auto& p : devices->pins()) {
@@ -460,6 +478,16 @@ private:
 			auto* d = dynamic_cast<IDS2408*>(devices->get_dev(rom_to_code(rom)));
 			if (!d)
 				return error(404, "Not Found");
+			if (by_level) {
+				if (!p.pwm)
+					return error(400, "Bad Request");
+				// coverity[sleep] - a bus transaction, on this thread only
+				if (d->level_set((uint8_t)pin, (uint8_t)level) != 0xAA)
+					return error(502, "Bad Gateway");
+				logger->info(std::format("web: {}.{} level {}", rom, pin, level));
+				dirty = true;
+				return json_reply(json{ { "ok", true } });
+			}
 			// coverity[sleep] - a bus transaction, on this thread only
 			if (d->pin_switch((uint8_t)pin, on ? ON : OFF) != 0)
 				return error(502, "Bad Gateway");
@@ -477,7 +505,7 @@ private:
 
 		if (!get(j, "role", name) || !get(j, "on", on))
 			return error(400, "Bad Request");
-		auto role = pin_role_parse(name);
+		auto role = pin_role_parse(std::move(name));
 		if (!role || !is_output_role(*role))
 			return error(400, "Bad Request");
 		int failed = devices->role_switch(*role, on);
@@ -700,8 +728,13 @@ Certificate Trust Settings &gt; full trust.</p>
 
 		if (fd < 0)
 			return;
-		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		// without the timeouts one slow client would stall the server
+		if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+		    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+			logger->warn(std::format("web: socket timeout: {}", std::strerror(errno)));
+			::close(fd);
+			return;
+		}
 		Conn c{ fd, nullptr };
 		if (plain) {
 			handle_plain(c);
@@ -806,10 +839,13 @@ Certificate Trust Settings &gt; full trust.</p>
 			if (fd < 0)
 				continue;
 			int one = 1, zero = 0;
-			setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+			// without it only a restart soon after a stop may fail to bind
+			if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0)
+				logger->warn(std::format("web: SO_REUSEADDR: {}", std::strerror(errno)));
 			// "" is every address, IPv4 too
 			if (a->ai_family == AF_INET6 && c.bind.empty())
-				setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+				if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) != 0)
+					logger->warn(std::format("web: IPv6 only, {}", std::strerror(errno)));
 			if (::bind(fd, a->ai_addr, a->ai_addrlen) == 0 && ::listen(fd, 8) == 0)
 				break;
 			::close(fd);
@@ -984,17 +1020,18 @@ public:
 			if (worker.joinable() && c.port == cfg.port && c.bind == cfg.bind &&
 			    c.cert == cfg.cert && c.key == cfg.key && c.http_port == cfg.http_port &&
 			    !renewed) {
-				cfg = c;
+				cfg = std::move(c);
 				return;
 			}
-			cfg = c;
+			cfg = std::move(c);
 		}
 		stop_server();
 		start_server();
 	}
 
-	/* "tmin -1.8\n...fetched 10:00, next 13:00\n" into an object, null
-	   while there are no values (yet), see weather.js */
+	/* "tmin -1.8\n...fetched 10:00, next 13:00\n" into an object; while
+	   there are no values only {"status": "waiting"} or the error, so the
+	   page can tell why; null without the file */
 	static json parse_weather(const std::string& text)
 	{
 		static const char* keys[] = { "tmin", "tmax", "temp", "rain", "rain_prob",
@@ -1017,9 +1054,12 @@ public:
 				continue;
 			char* end = nullptr;
 			double d = std::strtod(v.c_str(), &end);
-			w[k] = end != v.c_str() ? json(std::round(d * 10) / 10) : json(nullptr);
+			w[std::move(k)] = end != v.c_str() ? json(std::round(d * 10) / 10) : json(nullptr);
 		}
-		return w.contains("tmin") ? w : json(nullptr);
+		if (w.contains("tmin"))
+			return w;
+		std::string first = text.substr(0, text.find('\n'));
+		return first.empty() ? json(nullptr) : json{ { "status", first } };
 	}
 
 	void read_weather()
