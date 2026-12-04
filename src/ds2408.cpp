@@ -441,6 +441,7 @@ PinInfo ds2408::pin_info(int i) const
 	info.rom = rom;
 	info.pin = i;
 	info.output = pin_is_output(i);
+	info.pwm = cfg[CFG_PIN_ID + i] == CFG_OUT_PWM;
 	info.on = info.output ? pin_is_on(i) : (data[PIO_LS] & (1 << i)) != 0;
 	return info;
 }

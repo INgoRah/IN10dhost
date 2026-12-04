@@ -9,10 +9,12 @@
  * request per connection, enough for a handful of browsers at home.
  *
  *   GET  /                 the page, files from "root"
- *   GET  /api/state        rooms, outputs, inputs and temperatures, and the
- *                          weather when weather.js runs (status/weather)
+ *   GET  /api/state        rooms, outputs, inputs, temperatures and humidity,
+ *                          the power meters, and the weather when weather.js
+ *                          runs (status/weather)
  *   GET  /api/events       the same as server-sent events, on every change
- *   POST /api/pin          {"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}
+ *   POST /api/pin          {"rom": "29.0701F8FE6677F4", "pin": 2, "on": true},
+ *                          a PWM output also {"rom", "pin", "level": 0..100}
  *   POST /api/role         {"role": "light", "on": false}
  *
  * Config (plugins/web in in10d.json), all optional:
@@ -283,6 +285,10 @@ private:
 				{ "name", p.name },
 				{ "on", p.on },
 			};
+			if (p.pwm) {
+				o["pwm"] = true;
+				o["level"] = p.level;
+			}
 			if (p.output && is_output_role(p.role))
 				rooms[p.room].outputs.push_back(std::move(o));
 			else
@@ -290,6 +296,8 @@ private:
 		}
 		for (const auto& t : devices->temps()) {
 			json o{ { "rom", t.rom }, { "name", t.name }, { "stale", t.stale } };
+
+			o["hum"] = t.hum >= 0 ? json(t.hum) : json(nullptr);
 
 			if (t.ok)
 				last_temp[t.rom] = t.temp;
@@ -314,7 +322,12 @@ private:
 			out.push_back({ { "name", "" }, { "outputs", r.outputs },
 				{ "inputs", r.inputs }, { "temps", r.temps } });
 		}
-		json state{ { "rooms", out } };
+		json meters = json::array();
+		for (const auto& m : devices->meters())
+			meters.push_back({ { "rom", m.rom }, { "name", m.name },
+				{ "power", m.seen ? json(m.power) : json(nullptr) }, { "total", m.total } });
+
+		json state{ { "rooms", out }, { "meters", meters } };
 		std::lock_guard<std::mutex> lk(wx_mtx);
 		state["weather"] = weather;
 		return state;
@@ -448,8 +461,13 @@ private:
 		std::string rom;
 		int pin = -1;
 		bool on = false;
+		int level = -1;
 
-		if (!get(j, "rom", rom) || !get(j, "pin", pin) || !get(j, "on", on))
+		// on/off, or for a PWM output a level instead
+		bool by_level = get(j, "level", level);
+		if (!get(j, "rom", rom) || !get(j, "pin", pin) || (!by_level && !get(j, "on", on)))
+			return error(400, "Bad Request");
+		if (by_level && (level < 0 || level > 100))
 			return error(400, "Bad Request");
 
 		for (const auto& p : devices->pins()) {
@@ -460,6 +478,16 @@ private:
 			auto* d = dynamic_cast<IDS2408*>(devices->get_dev(rom_to_code(rom)));
 			if (!d)
 				return error(404, "Not Found");
+			if (by_level) {
+				if (!p.pwm)
+					return error(400, "Bad Request");
+				// coverity[sleep] - a bus transaction, on this thread only
+				if (d->level_set((uint8_t)pin, (uint8_t)level) != 0xAA)
+					return error(502, "Bad Gateway");
+				logger->info(std::format("web: {}.{} level {}", rom, pin, level));
+				dirty = true;
+				return json_reply(json{ { "ok", true } });
+			}
 			// coverity[sleep] - a bus transaction, on this thread only
 			if (d->pin_switch((uint8_t)pin, on ? ON : OFF) != 0)
 				return error(502, "Bad Gateway");
@@ -993,8 +1021,9 @@ public:
 		start_server();
 	}
 
-	/* "tmin -1.8\n...fetched 10:00, next 13:00\n" into an object, null
-	   while there are no values (yet), see weather.js */
+	/* "tmin -1.8\n...fetched 10:00, next 13:00\n" into an object; while
+	   there are no values only {"status": "waiting"} or the error, so the
+	   page can tell why; null without the file */
 	static json parse_weather(const std::string& text)
 	{
 		static const char* keys[] = { "tmin", "tmax", "temp", "rain", "rain_prob",
@@ -1019,7 +1048,10 @@ public:
 			double d = std::strtod(v.c_str(), &end);
 			w[k] = end != v.c_str() ? json(std::round(d * 10) / 10) : json(nullptr);
 		}
-		return w.contains("tmin") ? w : json(nullptr);
+		if (w.contains("tmin"))
+			return w;
+		std::string first = text.substr(0, text.find('\n'));
+		return first.empty() ? json(nullptr) : json{ { "status", first } };
 	}
 
 	void read_weather()

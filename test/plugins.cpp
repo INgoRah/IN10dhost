@@ -23,6 +23,7 @@
 #include "ow_devices.h"
 #include "plugins.h"
 #include "ds2408.h"
+#include "ds1820.h"
 #include "switch_handler.h"
 
 extern OwDevices ow;
@@ -1201,6 +1202,12 @@ TEST_F(PluginsTest, WebState)
 	ASSERT_EQ(dev->fs_write(role, "light", 5), 5);
 	ASSERT_EQ(dev->fs_write(room, "hall", 4), 4);
 	sensor->room = "hall";
+	// a reading with humidity, as an owSlave sends it; set here, the
+	// bus is not set up for every order the tests run in
+	auto* ds = dynamic_cast<ds1820*>(sensor);
+	ASSERT_NE(ds, nullptr);
+	ds->temp_ok = true;
+	ds->hum = 60;
 
 	// a page of its own to serve
 	auto root = std::filesystem::temp_directory_path() / "in10d-web-test";
@@ -1226,6 +1233,36 @@ TEST_F(PluginsTest, WebState)
 	EXPECT_TRUE(light) << body;
 	ASSERT_EQ(hall["temps"].size(), 1u);
 	EXPECT_EQ(hall["temps"][0]["rom"], "28.0501FAFE6677A0");
+	EXPECT_EQ(hall["temps"][0]["hum"], 60);
+	EXPECT_TRUE(j["meters"].is_array()) << body;
+
+	// a PWM output: a level instead of on/off
+	std::string role3 = "pin.3/role", room3 = "pin.3/room";
+	uint8_t cfg3 = dev->cfg[CFG_PIN_ID + 3];
+	dev->cfg[CFG_PIN_ID + 3] = CFG_OUT_PWM;
+	ASSERT_EQ(dev->fs_write(role3, "light", 5), 5);
+	ASSERT_EQ(dev->fs_write(room3, "hall", 4), 4);
+	EXPECT_EQ(http("POST", "/api/pin", R"({"rom":"29.0701F8FE6677F4","pin":3,"level":40})").first, 200);
+	std::tie(st, body) = http("GET", "/api/state");
+	json dim, st3 = json::parse(body);
+	for (const auto& r : st3["rooms"])
+		for (const auto& p : r["outputs"])
+			if (p["pin"] == 3 && p["rom"] == "29.0701F8FE6677F4")
+				dim = p;
+	EXPECT_EQ(dim["pwm"], true) << body;
+	EXPECT_EQ(dim["level"], 40);
+	EXPECT_EQ(dim["on"], true);
+	// out of range, or an output that is not PWM
+	EXPECT_EQ(http("POST", "/api/pin", R"({"rom":"29.0701F8FE6677F4","pin":3,"level":101})").first, 400);
+	uint8_t cfg2 = dev->cfg[CFG_PIN_ID + 2];
+	dev->cfg[CFG_PIN_ID + 2] = CFG_OUT_LOW;
+	EXPECT_EQ(http("POST", "/api/pin", R"({"rom":"29.0701F8FE6677F4","pin":2,"level":40})").first, 400);
+	dev->cfg[CFG_PIN_ID + 2] = cfg2;
+	EXPECT_EQ(http("POST", "/api/pin", R"({"rom":"29.0701F8FE6677F4","pin":3,"level":0})").first, 200);
+	EXPECT_EQ(dev->pins[3].level, 0);
+	dev->fs_write(role3, "", 0);
+	dev->fs_write(room3, "", 0);
+	dev->cfg[CFG_PIN_ID + 3] = cfg3;
 
 	// the page, and nothing outside its root
 	std::tie(st, body) = http("GET", "/");
@@ -1484,6 +1521,8 @@ TEST_F(PluginsTest, WeatherScript)
 {
 	if (!jsengine_available() || !web_available())
 		GTEST_SKIP() << "no jsengine or web plugin";
+	// the busses, the page lists the devices on them
+	ow.update_data();
 	auto root = std::filesystem::temp_directory_path() / "in10d-weather-test";
 	std::filesystem::create_directories(root);
 	// an Open-Meteo answer, by day now
@@ -1524,6 +1563,11 @@ TEST_F(PluginsTest, WeatherScript)
 	EXPECT_EQ(file("weather/sun"), "25\n");
 	EXPECT_EQ(file("weather/clouds"), "100\n");
 	EXPECT_NE(file("status/weather").find("tmin -1.8\n"), std::string::npos);
+	// and on the page, the web plugin reads it with the next events
+	plugins.action(ACT_READY);
+	auto [st, body] = http("GET", "/api/state");
+	ASSERT_EQ(st, 200);
+	EXPECT_EQ(json::parse(body)["weather"]["tmin"], -1.8) << body;
 	plugins.cleanup();
 	std::filesystem::remove_all(root);
 }
@@ -1580,7 +1624,8 @@ TEST_F(PluginsTest, WebWeather)
 	// nothing yet
 	auto [st, body] = http("GET", "/api/state");
 	ASSERT_EQ(st, 200);
-	EXPECT_TRUE(json::parse(body)["weather"].is_null()) << body;
+	// weather.js runs, but has nothing yet: its status for the page
+	EXPECT_EQ(json::parse(body)["weather"], (json{ { "status", "waiting" } })) << body;
 
 	std::string w = "tmin -1.8\ntmax 7\ntemp 5.9\nrain 0.1\nrain_prob 8\nsun 25\nclouds -\n"
 		"fetched 10:00, next 13:00\n";

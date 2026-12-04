@@ -7,6 +7,7 @@ build-*/*
 include/nlohmann/*
 .vscode/*
 out/*
+*.patch
 *.vcd
 coverage.info
 *.jsonhil/hil.toml

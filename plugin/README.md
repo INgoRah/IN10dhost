@@ -408,11 +408,24 @@ once per device and ten minutes, with a count of the repeats.
 ## web
 
 A small web page for phone and desktop: a card per room with its
-lights, heating and other outputs to switch, its inputs (motion,
-contacts) and its temperature, plus "all lights off". With
-[weather.js](weather.js) running, a weather card comes first: the
-temperature now, today's minimum and maximum, rain, the chance of
-rain and sunshine (read from `status/weather` every 10 s). Nothing is
+lights, heating and other outputs to switch (a slider 0..100 % for a
+PWM output), its inputs (motion, contacts), its temperature and
+humidity, plus "all lights off". Two
+tabs: "Home" for the whole house, "Rooms" for the room cards (the tab
+is kept in the address, `#rooms`). Home shows:
+
+- the weather, with [weather.js](weather.js) running: the temperature
+  now, today's minimum and maximum, rain, the chance of rain and
+  sunshine (read from `status/weather` every 10 s)
+- the power now and the energy counted, with a power meter (the
+  Arduino on I2C, `ard_i2c`). The power is worked out from the time
+  between two impulses (2 Wh each) and capped by the time since the
+  last one, so it falls when no impulse comes
+- what is on: the lights and the heating, and the range of the indoor
+  temperatures and humidity
+
+Humidity is shown for sensors that send it (owSlave); a real DS18B20
+has none. Nothing is
 generated: the page is built from the roles and rooms of the pins and
 the rooms of the sensors as they are when it is loaded, a room set
 later shows up on the next update. Changes reach open pages at once as
@@ -478,9 +491,9 @@ The API, for anything else that wants it:
 
 | request | |
 |---|---|
-| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}}`, `weather` null without weather.js |
+| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js |
 | `GET /api/events` | the same as server-sent events, on every change |
-| `POST /api/pin` | `{"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}`, outputs with a role only |
+| `POST /api/pin` | `{"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}`, outputs with a role only; a PWM output also `{"rom": ..., "pin": 3, "level": 40}` (0..100) |
 | `POST /api/role` | `{"role": "light", "on": false}`, every output of that role |
 
 The page is [web/index.html](../web/index.html), no framework; any
