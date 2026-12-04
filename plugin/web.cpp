@@ -505,7 +505,7 @@ private:
 
 		if (!get(j, "role", name) || !get(j, "on", on))
 			return error(400, "Bad Request");
-		auto role = pin_role_parse(name);
+		auto role = pin_role_parse(std::move(name));
 		if (!role || !is_output_role(*role))
 			return error(400, "Bad Request");
 		int failed = devices->role_switch(*role, on);
@@ -728,8 +728,13 @@ Certificate Trust Settings &gt; full trust.</p>
 
 		if (fd < 0)
 			return;
-		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		// without the timeouts one slow client would stall the server
+		if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+		    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+			logger->warn(std::format("web: socket timeout: {}", std::strerror(errno)));
+			::close(fd);
+			return;
+		}
 		Conn c{ fd, nullptr };
 		if (plain) {
 			handle_plain(c);
@@ -834,10 +839,13 @@ Certificate Trust Settings &gt; full trust.</p>
 			if (fd < 0)
 				continue;
 			int one = 1, zero = 0;
-			setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+			// without it only a restart soon after a stop may fail to bind
+			if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0)
+				logger->warn(std::format("web: SO_REUSEADDR: {}", std::strerror(errno)));
 			// "" is every address, IPv4 too
 			if (a->ai_family == AF_INET6 && c.bind.empty())
-				setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+				if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) != 0)
+					logger->warn(std::format("web: IPv6 only, {}", std::strerror(errno)));
 			if (::bind(fd, a->ai_addr, a->ai_addrlen) == 0 && ::listen(fd, 8) == 0)
 				break;
 			::close(fd);
@@ -1012,10 +1020,10 @@ public:
 			if (worker.joinable() && c.port == cfg.port && c.bind == cfg.bind &&
 			    c.cert == cfg.cert && c.key == cfg.key && c.http_port == cfg.http_port &&
 			    !renewed) {
-				cfg = c;
+				cfg = std::move(c);
 				return;
 			}
-			cfg = c;
+			cfg = std::move(c);
 		}
 		stop_server();
 		start_server();
@@ -1046,7 +1054,7 @@ public:
 				continue;
 			char* end = nullptr;
 			double d = std::strtod(v.c_str(), &end);
-			w[k] = end != v.c_str() ? json(std::round(d * 10) / 10) : json(nullptr);
+			w[std::move(k)] = end != v.c_str() ? json(std::round(d * 10) / 10) : json(nullptr);
 		}
 		if (w.contains("tmin"))
 			return w;
