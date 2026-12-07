@@ -292,6 +292,7 @@ bool SwitchHandler::switchHandle(uint8_t busNr, uint8_t adr1)
 	// no latch left (srcData() warned): no source to look up
 	if (src.data == 0)
 		return false;
+	input_event(src);
 #if 0
 	for (i = 0; i < MAX_TIMED_SWITCH; i++) {
 	}
@@ -343,6 +344,28 @@ bool SwitchHandler::switchHandle(uint8_t busNr, uint8_t adr1)
 		}
 	}
 	return false;
+}
+
+/* The event line of a press (button, motion, contact), whether a
+   switch acts on it or not: "input role=motion room=kitchen name=PIR
+   dev=Hall pin=3 press=short level=1". press: short, long (released)
+   or hold (long, started); level: the sensed level read with it. */
+void SwitchHandler::input_event(union s_adr src) const
+{
+	ds2408* dev = (ds2408*)ow->find(src.sa.bus, src.sa.adr, 0x29);
+	int pin = src.sa.latch - 1;
+
+	if (!dev || pin < 0 || pin > 7)
+		return;
+	PinInfo p = dev->pin_info(pin);
+	logger.event("input" +
+		Logger::kv("role", pin_role_str(p.role)) +
+		Logger::kv("room", p.room) +
+		Logger::kv("name", p.name) +
+		Logger::kv("dev", dev->display_name()) +
+		Logger::kv("pin", std::to_string(pin)) +
+		Logger::kv("press", src.sa.press == 1 ? "long" : src.sa.press == 2 ? "hold" : "short") +
+		Logger::kv("level", p.on ? "1" : "0"));
 }
 
 bool SwitchHandler::all_disabled() const

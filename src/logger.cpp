@@ -18,12 +18,30 @@ std::string Logger::levelToString(LogLevel level) {
 		case LogLevel::DEBUG: return "DEBUG";
 		case LogLevel::VERBOSE: return "VERBOSE";
 		case LogLevel::INFO:  return "INFO";
+		case LogLevel::EVENT: return "EVENT";
 		case LogLevel::WARN:  return "WARN";
 		case LogLevel::ERROR: return "ERROR";
 		default: return "UNKNOWN";
 	}
 }
 #endif
+
+std::string Logger::kv(const std::string& key, const std::string& val)
+{
+	bool quote = val.empty() ||
+		val.find_first_of(" \t\"=") != std::string::npos;
+	std::string s = " " + key + "=";
+
+	if (!quote)
+		return s + val;
+	s += '"';
+	for (char c : val) {
+		if (c == '"')
+			s += '\\';
+		s += c;
+	}
+	return s + '"';
+}
 
 Logger::Recent Logger::warnings() const
 {

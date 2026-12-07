@@ -236,6 +236,8 @@ class SwitchHandler : IFs {
 		// a ds2408 reported a watchdog reset, see dev_alarm()
 		void dev_watchdog(ds2408* dev);
 		bool switchHandle(uint8_t busNr, uint8_t adr1);
+		// the event line of a press, see Logger::event()
+		void input_event(union s_adr src) const;
 		bool switchHandle(uint8_t busNr, uint8_t adr1, uint8_t latch);
 		bool switchLevel(union pio dst, uint8_t level);
 		// Off timers of target IOs, used by timed switches (and meant for

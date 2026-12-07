@@ -857,3 +857,37 @@ TEST_F(DevTest, LoadUnknownDeviceTypeThrows)
 	EXPECT_THROW(ow.load(path), std::runtime_error);
 	std::remove(path);
 }
+/* the temperature event lines: at most every 15 minutes, when moved by
+   0.2 degrees, else hourly */
+TEST_F(DevTest, Ds1820TempEvent)
+{
+	ow.update_device(0, "28.0801F7FE6677E3");
+	ow.update_data();
+	ds1820* dev = (ds1820*)ow.find(0, 8, 0x28);
+	ASSERT_NE(dev, nullptr);
+	dev->name = "Office";
+	dev->ev_temp.reset();
+	auto t0 = HrClock::now();
+	auto at = [&](int secs, float temp) {
+		dev->temp = temp;
+		testing::internal::CaptureStdout();
+		dev->temp_event(t0 + std::chrono::seconds(secs));
+		return testing::internal::GetCapturedStdout();
+	};
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::EVENT);
+
+	EXPECT_EQ(at(0, 21.0f), "<5>temp dev=Office val=21.00\n");
+	// too soon, however much it moved
+	EXPECT_EQ(at(600, 25.0f), "");
+	// due, but moved too little
+	EXPECT_EQ(at(900, 21.1f), "");
+	// due and moved
+	EXPECT_EQ(at(1000, 21.3f), "<5>temp dev=Office val=21.30\n");
+	// unchanged: after an hour anyway
+	EXPECT_EQ(at(1000 + 3599, 21.3f), "");
+	EXPECT_EQ(at(1000 + 3600, 21.3f), "<5>temp dev=Office val=21.30\n");
+
+	logger.set_level(lvl);
+	dev->name = "";
+}

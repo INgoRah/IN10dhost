@@ -137,6 +137,37 @@ echo 29.0701F8FE6677F4 > /mnt/1wire/settings/unplug
 Both accept the ROM without the CRC byte as well (`290701F8FE6677`).
 Plugins get an `ACT_DEV_CHANGE` event with `"state": "stale"`,
 `"running"` or `"unplugged"`.
+## events
+
+What happens in the house is logged as events, one line each, at
+their own log level 5 (syslog's notice): between warnings (4) and info
+(6). Level 5 (`echo 5 > /mnt/1wire/settings/log`) shows them with the
+warnings and errors but without the info. The journal keeps them with
+their time:
+
+```sh
+journalctl -u in10dfs -p notice..notice --since yesterday
+```
+
+Each line is the kind, then `key=value` pairs (a value with a blank in
+double quotes):
+
+```
+input role=motion room=kitchen name=PIR dev=Hall pin=3 press=short level=1
+output role=light room=kitchen name=Ceiling dev=Hall pin=2 on=1
+temp dev=Office val=21.44
+```
+
+- `input`: a press of a button, motion or contact (latch), whether a
+  switch acts on it or not. `press`: `short`, `long` (released) or
+  `hold` (long, started); `level`: the sensed level read with it.
+- `output`: a plain output switched, by whatever (switch, timer,
+  file system, plugin).
+- `temp`: a DS18x20 reading, at most every 15 minutes, when it moved
+  by 0.2 °C since the last one, else hourly.
+
+Scripts add their own with `ow.event()`, e.g. `ow.event("presence
+count=2")`.
 
 ## ds2408 watchdog
 

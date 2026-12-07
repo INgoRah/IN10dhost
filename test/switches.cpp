@@ -942,3 +942,48 @@ TEST_F(SwTest, RoomDarkSwitches)
 	dst->pin_switch(1, OFF);
 	dst->pin_switch(2, OFF);
 }
+
+/* the event lines of a press and of the output it switches, see
+   Logger::event() */
+TEST_F(SwTest, Events)
+{
+	char buf[32];
+	uint8_t adr[] = { 0x29, 0x02, 0x01, 0xab, 0xbd, 0x66, 0x77, 0x9a };
+
+	strcpy(buf, "33");
+	fs_ops.write("/29.0202abbd6677d4/pin.0/func", buf, 3, 0, nullptr);
+	fs_ops.write("/29.0202abbd6677d4/pin.0/role", "light", 5, 0, nullptr);
+	fs_ops.write("/29.0202abbd6677d4/pin.0/room", "Living", 6, 0, nullptr);
+	fs_ops.write("/29.0202abbd6677d4/pin.0/name", "Ceiling light", 13, 0, nullptr);
+	fs_ops.write("/29.0201abbd66779a/pin.2/role", "motion", 6, 0, nullptr);
+	fs_ops.write("/29.0201abbd66779a/pin.2/room", "Hall", 4, 0, nullptr);
+	fs_ops.write("/29.0201abbd66779a/pin.2/name", "PIR", 3, 0, nullptr);
+	fs_ops.write("/29.0202abbd6677d4/PIO.0", "0", 2, 0, nullptr);
+	strcpy(buf, "1 2 3 2 2 0");
+	EXPECT_GT(fs_ops.write("/switches/add", buf, strlen(buf) + 1, 0, nullptr), 0);
+
+	ds2408* dev = (ds2408*)ow.find(0x290201ABBD66779A);
+	ASSERT_NE(dev, nullptr);
+	dev->data[PIO_LS] = 0x04;
+	dev->data[PIO_LATCH] = 0x04;
+	dev->data[PIO_TIME] = 0xff;
+
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::EVENT);
+	testing::internal::CaptureStdout();
+	EXPECT_TRUE(swHdl.dev_alarm(1, adr));
+	logger.info("not an event");
+	std::string out = testing::internal::GetCapturedStdout();
+	logger.set_level(lvl);
+
+	EXPECT_NE(out.find("<5>input role=motion room=hall name=PIR dev="), std::string::npos) << out;
+	EXPECT_NE(out.find(" pin=2 press=short level=1\n"), std::string::npos) << out;
+	EXPECT_NE(out.find("<5>output role=light room=living name=\"Ceiling light\" dev="), std::string::npos) << out;
+	EXPECT_NE(out.find(" pin=0 on=1\n"), std::string::npos) << out;
+	EXPECT_EQ(out.find("not an event"), std::string::npos) << out;
+
+	for (const char* f : { "pin.0/role", "pin.0/room", "pin.0/name" })
+		fs_ops.write((std::string("/29.0202abbd6677d4/") + f).c_str(), "", 0, 0, nullptr);
+	for (const char* f : { "pin.2/role", "pin.2/room", "pin.2/name" })
+		fs_ops.write((std::string("/29.0201abbd66779a/") + f).c_str(), "", 0, 0, nullptr);
+}

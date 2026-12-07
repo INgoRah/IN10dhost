@@ -27,6 +27,12 @@
    DS1820_RETRIES times, then the interval again */
 #define DS1820_RETRY_MS 1000L
 #define DS1820_RETRIES 2
+/* The event lines of the temperature (Logger::event()): at most one
+   per DS1820_EVENT_MIN_S, when it moved by DS1820_EVENT_DELTA since the
+   last one, else after DS1820_EVENT_MAX_S anyway */
+#define DS1820_EVENT_MIN_S 900
+#define DS1820_EVENT_MAX_S 3600
+#define DS1820_EVENT_DELTA 0.2f
 
 class ds1820 : public OwDev, public IDS1820 {
 	private:
@@ -49,6 +55,11 @@ class ds1820 : public OwDev, public IDS1820 {
 		float settle_ref = 0;
 		int settled = 0;
 		void poll_adapt(float t);
+		// the temperature and the time of the last event line
+		std::optional<float> ev_temp;
+		HrClock::time_point ev_time;
+		// the event line of a reading, when due, see DS1820_EVENT_MIN_S
+		void temp_event(HrClock::time_point now);
 		// reads the last conversion: adapts the polling, logs a change
 		void reading();
 		// poll_interval, while fast divided by fast_factor
@@ -66,6 +77,7 @@ class ds1820 : public OwDev, public IDS1820 {
 		FRIEND_TEST(DevTest, Ds1820PollConvertThenRead);
 		FRIEND_TEST(DevTest, Ds1820AlarmReadsOnly);
 		FRIEND_TEST(DevTest, Ds1820CrcRetry);
+		FRIEND_TEST(DevTest, Ds1820TempEvent);
 		// GTest: the next that many scratchpad reads get a wrong CRC
 		int sim_crc_fail = 0;
 #endif
