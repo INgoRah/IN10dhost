@@ -598,6 +598,10 @@ int OwDevices::unplug(const string& rom)
 
 std::vector<OwDev*> OwDevices::list_devices(int bus)
 {
+	// before the busses are set up (or a bus out of range): none, not
+	// a read past the vector
+	if (bus < 0 || (size_t)bus >= cache.busses.size())
+		return {};
 	return cache.busses[bus].devices;
 }
 

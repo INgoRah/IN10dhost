@@ -62,6 +62,27 @@
  *                            was queued, false when too many are pending
  *                            or built without libcurl. A reload of the
  *                            script drops its pending callbacks.
+ *   ow.http_post(url, body, opts, cb)
+ *                            the same as a POST of body; opts (may be
+ *                            null): headers ["Name: value", ...], user
+ *                            and password (basic or digest, as the
+ *                            server asks), e.g. for SOAP (fritzbox.js)
+ *   ow.file_read(path)       a file of any plugin, e.g. "fritzbox/home",
+ *                            as text (at most 16 KB); null when there is
+ *                            none or it cannot be read, also for one of
+ *                            the calling script itself
+ *   ow.config_set(key, value)
+ *                            set an option of this script (a JSON value;
+ *                            undefined removes it), seen by ow.config()
+ *                            at once and saved with the config - how a
+ *                            script keeps a setting over a restart
+ *   ow.probe(ip, ports, cb)  is an IPv4 address there: an ICMP echo and
+ *                            a TCP connect to each of ports (null:
+ *                            62078, the iPhone's, which answers asleep
+ *                            too); a reply or a refused connection is
+ *                            there. cb(1, "icmp"|"tcp") or cb(0, "")
+ *                            after at most PROBE_TIMEOUT_MS. Without
+ *                            libcurl too.
  *
  * Reading one of these files calls onRead(path) in the script, what it
  * returns is the file's content (null or undefined: not readable).
@@ -104,6 +125,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
+#include <netinet/ip_icmp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "plugin.h"
 #include "interface/ds2408.h"
@@ -124,6 +152,9 @@
 #define HTTP_TIMEOUT_S 15
 #define HTTP_MAX_BODY (512 * 1024)
 #define HTTP_MAX_PENDING 8
+/* ow.probe(): how long to wait for an answer */
+#define PROBE_TIMEOUT_MS 1500
+#define PROBE_MAX_PORTS 4
 /* the file below settings/plugins/jsengine/ that adds a script */
 #define ADD_FILE "add"
 
@@ -152,6 +183,8 @@ private:
 		/* the callbacks of its ow.http_get() calls by request id, freed
 		   with the context */
 		std::map<uint64_t, JSValue> http_cb;
+		/* inside one of its callbacks: not to be called again */
+		int busy = 0;
 	};
 	/* in the order of the config, which is the order events reach them;
 	   by pointer, each context's opaque points at its Script */
@@ -165,6 +198,8 @@ private:
 	/* a script that drives a PIO from its ACT_DEV_CHANGE handler would
 	   otherwise re-enter through ds2408::pio_set() without end */
 	int depth;
+	/* in ow.file_read(): another script's onRead() may run nested */
+	bool nested_read = false;
 	std::chrono::steady_clock::time_point deadline;
 
 	/* ow.http_get(): the requests go to a thread of its own, the answers
@@ -173,6 +208,13 @@ private:
 	struct HttpReq {
 		uint64_t id;
 		std::string url;
+		bool post = false;
+		/* ow.probe(): url is the address */
+		bool probe = false;
+		std::vector<int> ports;
+		std::string body;
+		std::vector<std::string> headers;
+		std::string user, password;
 	};
 	struct HttpRes {
 		uint64_t id;
@@ -599,6 +641,64 @@ private:
 		return JS_NewBool(ctx, rc >= 0);
 	}
 
+	/* ow.file_read(path): a file of any plugin, null when it fails */
+	static JSValue js_file_read(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+	{
+		JsEngine* self = engine_of(ctx);
+
+		if (argc < 1 || self == nullptr || self->files == nullptr)
+			return JS_NULL;
+		const char* p = JS_ToCString(ctx, argv[0]);
+		if (p == nullptr)
+			return JS_EXCEPTION;
+		std::string path(p);
+		JS_FreeCString(ctx, p);
+		std::vector<char> buf(16384);
+		// another script's file runs its onRead() in here, nested;
+		// one that is running itself (this one) gives -EBUSY
+		bool was = self->nested_read;
+		self->nested_read = true;
+		int n = self->files->file_read(path, buf.data(), buf.size());
+		self->nested_read = was;
+		if (n < 0)
+			return JS_NULL;
+		return JS_NewStringLen(ctx, buf.data(), (size_t)n);
+	}
+
+	static JSValue js_config_set(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+	{
+		Script* sc = script_of(ctx);
+
+		if (argc < 1 || sc == nullptr)
+			return JS_FALSE;
+		const char* k = JS_ToCString(ctx, argv[0]);
+		if (k == nullptr)
+			return JS_EXCEPTION;
+		std::string key(k);
+		JS_FreeCString(ctx, k);
+		if (key.empty())
+			return JS_FALSE;
+		if (!sc->options.is_object())
+			sc->options = json::object();
+		if (argc < 2 || JS_IsUndefined(argv[1])) {
+			sc->options.erase(key);
+			return JS_TRUE;
+		}
+		JSValue str = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+		if (JS_IsException(str))
+			return JS_EXCEPTION;
+		const char* t = JS_ToCString(ctx, str);
+		JS_FreeValue(ctx, str);
+		if (t == nullptr)
+			return JS_EXCEPTION;
+		json v = json::parse(t, nullptr, false);
+		JS_FreeCString(ctx, t);
+		if (v.is_discarded())
+			return JS_FALSE;
+		sc->options[key] = std::move(v);
+		return JS_TRUE;
+	}
+
 	/* ow.config(key[, default]): a setting of this script from the
 	   config ("options" of its entry), any JSON value as a JS one; the
 	   default, or undefined, when there is none. Without arguments all
@@ -672,10 +772,83 @@ private:
 			return JS_ThrowTypeError(ctx, "http_get: not an http(s) URL");
 		if (self == nullptr || sc == nullptr || !self->curl_ready)
 			return JS_FALSE;
-		return JS_NewBool(ctx, self->http_queue_add(*sc, url, argv[1]));
+		HttpReq req;
+		req.url = std::move(url);
+		return JS_NewBool(ctx, self->http_queue_add(*sc, std::move(req), argv[1]));
 	}
 
-	bool http_queue_add(Script& sc, const std::string& url, JSValueConst cb)
+	/* a string property of obj, false when it is there but no string */
+	static bool str_prop(JSContext* ctx, JSValueConst obj, const char* name, std::string& out)
+	{
+		JSValue v = JS_GetPropertyStr(ctx, obj, name);
+		bool ok = true;
+
+		if (JS_IsString(v)) {
+			const char* s = JS_ToCString(ctx, v);
+			if (s) {
+				out = s;
+				JS_FreeCString(ctx, s);
+			} else
+				ok = false;
+		} else if (!JS_IsUndefined(v) && !JS_IsNull(v))
+			ok = false;
+		JS_FreeValue(ctx, v);
+		return ok;
+	}
+
+	static JSValue js_http_post(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+	{
+		JsEngine* self = engine_of(ctx);
+		Script* sc = script_of(ctx);
+		HttpReq req;
+
+		if (argc < 4 || !JS_IsFunction(ctx, argv[3]))
+			return JS_ThrowTypeError(ctx, "http_post(url, body, opts, callback)");
+		for (int i = 0; i < 2; i++) {
+			const char* s = JS_ToCString(ctx, argv[i]);
+			if (s == nullptr)
+				return JS_EXCEPTION;
+			(i == 0 ? req.url : req.body) = s;
+			JS_FreeCString(ctx, s);
+		}
+		if (req.url.rfind("http://", 0) != 0 && req.url.rfind("https://", 0) != 0)
+			return JS_ThrowTypeError(ctx, "http_post: not an http(s) URL");
+		JSValueConst opts = argv[2];
+		if (JS_IsObject(opts)) {
+			if (!str_prop(ctx, opts, "user", req.user) ||
+			    !str_prop(ctx, opts, "password", req.password))
+				return JS_ThrowTypeError(ctx, "http_post: user and password are strings");
+			JSValue h = JS_GetPropertyStr(ctx, opts, "headers");
+			// an array, or anything with a length (JS_IsArray() differs
+			// between quickjs and quickjs-ng)
+			if (JS_IsObject(h)) {
+				JSValue len = JS_GetPropertyStr(ctx, h, "length");
+				uint32_t n = 0;
+				JS_ToUint32(ctx, &n, len);
+				JS_FreeValue(ctx, len);
+				for (uint32_t i = 0; i < n && i < 32; i++) {
+					JSValue e = JS_GetPropertyUint32(ctx, h, i);
+					const char* s = JS_ToCString(ctx, e);
+					JS_FreeValue(ctx, e);
+					if (s == nullptr) {
+						JS_FreeValue(ctx, h);
+						return JS_EXCEPTION;
+					}
+					// one header each, no smuggled lines
+					if (std::strpbrk(s, "\r\n") == nullptr)
+						req.headers.emplace_back(s);
+					JS_FreeCString(ctx, s);
+				}
+			}
+			JS_FreeValue(ctx, h);
+		}
+		if (self == nullptr || sc == nullptr || !self->curl_ready)
+			return JS_FALSE;
+		req.post = true;
+		return JS_NewBool(ctx, self->http_queue_add(*sc, std::move(req), argv[3]));
+	}
+
+	bool http_queue_add(Script& sc, HttpReq req, JSValueConst cb)
 	{
 		size_t pending = 0;
 
@@ -687,7 +860,8 @@ private:
 		sc.http_cb[id] = JS_DupValue(sc.ctx, cb);
 		{
 			std::lock_guard<std::mutex> lk(http_mtx);
-			http_queue.push_back({ id, url });
+			req.id = id;
+			http_queue.push_back(std::move(req));
 		}
 		if (!http_thread.joinable()) {
 			http_stop = false;
@@ -737,7 +911,25 @@ private:
 		curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, http_progress);
 		curl_easy_setopt(c, CURLOPT_XFERINFODATA, this);
 		curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+		curl_slist* hdrs = nullptr;
+		if (req.post) {
+			curl_easy_setopt(c, CURLOPT_POST, 1L);
+			curl_easy_setopt(c, CURLOPT_POSTFIELDS, req.body.c_str());
+			curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)req.body.size());
+			// a POST is not followed elsewhere
+			curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+			for (const auto& h : req.headers)
+				hdrs = curl_slist_append(hdrs, h.c_str());
+			if (hdrs)
+				curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+		}
+		if (!req.user.empty()) {
+			curl_easy_setopt(c, CURLOPT_USERNAME, req.user.c_str());
+			curl_easy_setopt(c, CURLOPT_PASSWORD, req.password.c_str());
+			curl_easy_setopt(c, CURLOPT_HTTPAUTH, (long)(CURLAUTH_BASIC | CURLAUTH_DIGEST));
+		}
 		CURLcode rc = curl_easy_perform(c);
+		curl_slist_free_all(hdrs);
 		if (rc == CURLE_OK) {
 			curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &res.status);
 		} else {
@@ -754,6 +946,179 @@ private:
 	}
 #endif
 
+	static uint16_t icmp_sum(const void* data, size_t len)
+	{
+		const uint8_t* p = (const uint8_t*)data;
+		uint32_t sum = 0;
+
+		for (size_t i = 0; i + 1 < len; i += 2)
+			sum += (uint32_t)(p[i] << 8 | p[i + 1]);
+		if (len & 1)
+			sum += (uint32_t)(p[len - 1] << 8);
+		while (sum >> 16)
+			sum = (sum & 0xffff) + (sum >> 16);
+		return htons((uint16_t)~sum);
+	}
+
+	/* an echo reply to our request in buf? raw sockets get the IP
+	   header too, and every ICMP packet of the host */
+	static bool icmp_reply(const uint8_t* buf, ssize_t n, bool raw, uint16_t id, uint16_t seq)
+	{
+		if (raw) {
+			if (n < (ssize_t)sizeof(iphdr))
+				return false;
+			size_t hl = (size_t)(((const iphdr*)buf)->ihl) * 4;
+			if (n < (ssize_t)(hl + sizeof(icmphdr)))
+				return false;
+			buf += hl;
+		} else if (n < (ssize_t)sizeof(icmphdr))
+			return false;
+		const icmphdr* h = (const icmphdr*)buf;
+		// a datagram socket's id is the kernel's
+		return h->type == ICMP_ECHOREPLY && ntohs(h->un.echo.sequence) == seq &&
+			(!raw || ntohs(h->un.echo.id) == id);
+	}
+
+	HttpRes probe_run(const HttpReq& req)
+	{
+		HttpRes res{ req.id, 0, "" };
+		sockaddr_in to{};
+
+		to.sin_family = AF_INET;
+		if (inet_pton(AF_INET, req.url.c_str(), &to.sin_addr) != 1)
+			return res;
+		// ICMP: unprivileged where ping_group_range allows, else raw (root)
+		bool raw = false;
+		int ic = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_ICMP);
+		if (ic < 0) {
+			ic = ::socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_ICMP);
+			raw = ic >= 0;
+		}
+		const uint16_t id = (uint16_t)(getpid() ^ (int)(req.id >> 16));
+		const uint16_t seq = (uint16_t)req.id;
+		if (ic >= 0) {
+			icmphdr h{};
+			h.type = ICMP_ECHO;
+			h.un.echo.id = htons(id);
+			h.un.echo.sequence = htons(seq);
+			h.checksum = icmp_sum(&h, sizeof(h));
+			if (::sendto(ic, &h, sizeof(h), 0, (sockaddr*)&to, sizeof(to)) < 0) {
+				::close(ic);
+				ic = -1;
+			}
+		}
+		// TCP: an accept or a reset, both are from the host itself
+		std::vector<int> tcp;
+		for (int port : req.ports) {
+			int t = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+			if (t < 0)
+				continue;
+			sockaddr_in a = to;
+			a.sin_port = htons((uint16_t)port);
+			if (::connect(t, (sockaddr*)&a, sizeof(a)) == 0 || errno == ECONNREFUSED) {
+				res.status = 1;
+				res.body = "tcp";
+				::close(t);
+				break;
+			}
+			if (errno == EINPROGRESS)
+				tcp.push_back(t);
+			else
+				::close(t);
+		}
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(PROBE_TIMEOUT_MS);
+		while (res.status == 0 && !http_stop && (ic >= 0 || !tcp.empty())) {
+			auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+				deadline - std::chrono::steady_clock::now()).count();
+			if (left <= 0)
+				break;
+			std::vector<pollfd> fds;
+			if (ic >= 0)
+				fds.push_back({ ic, POLLIN, 0 });
+			for (int t : tcp)
+				fds.push_back({ t, POLLOUT, 0 });
+			// short slices: a stop of the plugin is seen soon
+			if (::poll(fds.data(), fds.size(), (int)std::min<long long>(left, 200)) < 0 && errno != EINTR)
+				break;
+			for (const auto& f : fds) {
+				if (!f.revents)
+					continue;
+				if (f.fd == ic) {
+					uint8_t buf[256];
+					sockaddr_in from{};
+					socklen_t fl = sizeof(from);
+					ssize_t n;
+					while ((n = ::recvfrom(ic, buf, sizeof(buf), 0, (sockaddr*)&from, &fl)) > 0) {
+						if (from.sin_addr.s_addr == to.sin_addr.s_addr &&
+						    icmp_reply(buf, n, raw, id, seq)) {
+							res.status = 1;
+							res.body = "icmp";
+							break;
+						}
+						fl = sizeof(from);
+					}
+					continue;
+				}
+				int err = 0;
+				socklen_t el = sizeof(err);
+				if (getsockopt(f.fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 &&
+				    (err == 0 || err == ECONNREFUSED)) {
+					res.status = 1;
+					res.body = "tcp";
+				} else if (err != EINPROGRESS) {
+					// unreachable, or no route: this port says nothing
+					::close(f.fd);
+					tcp.erase(std::find(tcp.begin(), tcp.end(), f.fd));
+				}
+			}
+		}
+		if (ic >= 0)
+			::close(ic);
+		for (int t : tcp)
+			::close(t);
+		return res;
+	}
+
+	static JSValue js_probe(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+	{
+		JsEngine* self = engine_of(ctx);
+		Script* sc = script_of(ctx);
+		HttpReq req;
+
+		if (argc < 3 || !JS_IsFunction(ctx, argv[2]))
+			return JS_ThrowTypeError(ctx, "probe(ip, ports, callback)");
+		const char* s = JS_ToCString(ctx, argv[0]);
+		if (s == nullptr)
+			return JS_EXCEPTION;
+		req.url = s;
+		JS_FreeCString(ctx, s);
+		in_addr a;
+		if (inet_pton(AF_INET, req.url.c_str(), &a) != 1)
+			return JS_ThrowTypeError(ctx, "probe: not an IPv4 address");
+		if (JS_IsObject(argv[1])) {
+			JSValue len = JS_GetPropertyStr(ctx, argv[1], "length");
+			uint32_t n = 0;
+			JS_ToUint32(ctx, &n, len);
+			JS_FreeValue(ctx, len);
+			for (uint32_t i = 0; i < n && req.ports.size() < PROBE_MAX_PORTS; i++) {
+				JSValue e = JS_GetPropertyUint32(ctx, argv[1], i);
+				int32_t port = 0;
+				int r = JS_ToInt32(ctx, &port, e);
+				JS_FreeValue(ctx, e);
+				if (r != 0)
+					return JS_EXCEPTION;
+				if (port < 1 || port > 65535)
+					return JS_ThrowRangeError(ctx, "probe: port %d", port);
+				req.ports.push_back(port);
+			}
+		} else
+			req.ports.push_back(62078);
+		if (self == nullptr || sc == nullptr)
+			return JS_FALSE;
+		req.probe = true;
+		return JS_NewBool(ctx, self->http_queue_add(*sc, std::move(req), argv[2]));
+	}
+
 	void http_run()
 	{
 		for (;;) {
@@ -766,7 +1131,7 @@ private:
 				req = std::move(http_queue.front());
 				http_queue.pop_front();
 			}
-			HttpRes res = http_fetch(req);
+			HttpRes res = req.probe ? probe_run(req) : http_fetch(req);
 			std::lock_guard<std::mutex> lk(http_mtx);
 			http_done.push_back(std::move(res));
 		}
@@ -804,7 +1169,7 @@ private:
 				sc->http_cb.erase(it);
 				JSValue argv[2] = { JS_NewInt32(ctx, (int32_t)res.status),
 					JS_NewStringLen(ctx, res.body.data(), res.body.size()) };
-				JSValue r = call_guarded(ctx, cb, JS_UNDEFINED, 2, argv, "http_get callback");
+				JSValue r = call_guarded(ctx, cb, JS_UNDEFINED, 2, argv, "http callback");
 				JS_FreeValue(ctx, r);
 				JS_FreeValue(ctx, argv[0]);
 				JS_FreeValue(ctx, argv[1]);
@@ -856,8 +1221,13 @@ private:
 	{
 		deadline = std::chrono::steady_clock::now() +
 			std::chrono::milliseconds(SCRIPT_TIMEOUT_MS);
+		Script* sc = script_of(ctx);
 		depth++;
+		if (sc)
+			sc->busy++;
 		JSValue res = JS_Call(ctx, fn, self_obj, argc, argv);
+		if (sc)
+			sc->busy--;
 		depth--;
 		if (JS_IsException(res))
 			log_exception(ctx, what);
@@ -918,6 +1288,14 @@ private:
 			JS_NewCFunction(ctx, js_notify_photo, "notify_photo", 2));
 		JS_SetPropertyStr(ctx, owobj, "http_get",
 			JS_NewCFunction(ctx, js_http_get, "http_get", 2));
+		JS_SetPropertyStr(ctx, owobj, "http_post",
+			JS_NewCFunction(ctx, js_http_post, "http_post", 4));
+		JS_SetPropertyStr(ctx, owobj, "file_read",
+			JS_NewCFunction(ctx, js_file_read, "file_read", 1));
+		JS_SetPropertyStr(ctx, owobj, "config_set",
+			JS_NewCFunction(ctx, js_config_set, "config_set", 2));
+		JS_SetPropertyStr(ctx, owobj, "probe",
+			JS_NewCFunction(ctx, js_probe, "probe", 3));
 		JS_SetPropertyStr(ctx, global, "ow", owobj);
 		JS_FreeValue(ctx, global);
 	}
@@ -1045,15 +1423,22 @@ private:
 	int call_file(const char* name, const string& path, const char* data, size_t size,
 		JSValue& res, JSContext*& ctx)
 	{
-		if (depth > 0)
+		/* from inside a script only an onRead() of another one, by
+		   ow.file_read() */
+		bool nested = depth > 0;
+		if (nested && !(nested_read && data == nullptr))
 			return -EBUSY;
 		enter();
 		Script* sc = script_owning(path);
 		if (sc == nullptr)
 			return -ENOENT;
+		if (sc->busy)
+			return -EBUSY;
 		/* an edited script is loaded before, like for an action; that
-		   may well have dropped this file */
-		check_script(*sc);
+		   may well have dropped this file. Not nested: a reload runs
+		   events, the outer script is in the middle of one */
+		if (!nested)
+			check_script(*sc);
 		if (sc->ctx == nullptr || sc->files.count(path) == 0)
 			return -ENOENT;
 		ctx = sc->ctx;

@@ -6,7 +6,9 @@ After=network.target
 Type=simple
 User=root
 ExecStart=/usr/bin/in10dfs -d /opt/in10d.json -o allow_other -f /mnt/1wire
-ExecStop=/usr/bin/fusermount -u /mnt/1wire
+# no ExecStop: systemd's SIGTERM is an orderly stop (exit 0), the daemon
+# unmounts itself; a fusermount -u failed while anything had the mount
+# open (ioBroker) and the exit code 1 looked like a crash
 Restart=on-failure
 RestartSec=3s
 

@@ -6,6 +6,8 @@
 #include <fuse3/fuse.h>
 #include <string>
 #include <cctype>
+#include <atomic>
+#include <csignal>
 #include <set>
 #include "main.h"
 #include "fs.h"
@@ -25,7 +27,10 @@ extern OwDevices ow;
 class SwitchHandler;
 extern SwitchHandler swHdl;
 
-static struct fuse* g_fuse = nullptr;
+/* the running file system, from init() to destroy(); read by the
+   signal handler of fs_stop() */
+static std::atomic<struct fuse*> g_fuse{nullptr};
+static volatile sig_atomic_t g_stop = 0;
 
 static struct filetype root_dir[] = {
 	{ ".", 0 },
@@ -939,8 +944,29 @@ static int fs_utimens(const char* path, const struct timespec[2], struct fuse_fi
 
 static void* init(struct fuse_conn_info*, struct fuse_config*)
 {
-	g_fuse = fuse_get_context()->fuse;
+	struct fuse* f = fuse_get_context()->fuse;
+
+	g_fuse = f;
+	// a stop that came before the loop ran
+	if (g_stop)
+		fuse_exit(f);
 	return nullptr;
+}
+
+static void destroy(void*)
+{
+	g_fuse = nullptr;
+}
+
+/* Ends the loop of fuse_main(), from a signal handler too: fuse_exit()
+   only sets a flag, as libfuse's own handler does */
+void fs_stop()
+{
+	struct fuse* f = g_fuse.load();
+
+	g_stop = 1;
+	if (f)
+		fuse_exit(f);
 }
 
 void fs_init(fuse_operations* fs_ops) {
@@ -955,4 +981,5 @@ void fs_init(fuse_operations* fs_ops) {
 	fs_ops->read	= fs_read;
 	fs_ops->write   = fs_write;
 	fs_ops->init	= init;
+	fs_ops->destroy	= destroy;
 }
