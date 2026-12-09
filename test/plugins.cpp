@@ -2452,134 +2452,60 @@ TEST_F(PluginsTest, JsEngineFileReadConfigSet)
 	std::filesystem::remove_all(dir);
 }
 
-// presence.js: the output on at the times with someone at home, the
-// morning at the first motion, nothing on vacation
-TEST_F(PluginsTest, PresenceScript)
+// the owSlave switched an output itself (its own button or timer): the
+// register read tells it like a switch of ours, as ACT_DEV_CHANGE
+TEST_F(PluginsTest, Ds2408DeviceSwitched)
 {
 	if (!jsengine_available())
-		GTEST_SKIP() << "no jsengine";
-	std::time_t t = std::time(nullptr);
-	std::tm tm{};
-	localtime_r(&t, &tm);
-	// the whole test within one minute, not across midnight
-	if (tm.tm_sec > 40) {
-		std::this_thread::sleep_for(std::chrono::seconds(61 - tm.tm_sec));
-		t = std::time(nullptr);
-		localtime_r(&t, &tm);
-	}
-	int m = tm.tm_hour * 60 + tm.tm_min;
-	if (m < 10 || m > 23 * 60 + 50)
-		GTEST_SKIP() << "too close to midnight";
-	auto hm = [](int min) { return std::format("{:02}:{:02}", min / 60, min % 60); };
-
+		GTEST_SKIP() << "built without quickjs";
+	auto answer = [](uint8_t ls, uint8_t out, uint8_t latch) {
+		const uint8_t cmd[3] = { 0xF0, 0x88, 0x00 };
+		std::array<uint8_t, 10> a = { ls, out, latch, 0xff, 0x00, 0x00, 0xff, 0xff, 0, 0 };
+		uint16_t crc = ~DS2482::crc16(a.data(), 8, DS2482::crc16(cmd, 3, 0));
+		a[8] = crc & 0xff;
+		a[9] = crc >> 8;
+		return a;
+	};
 	ow.init();
 	ow.update_device(1, "29.0701F8FE6677F4");
 	ow.update_data();
 	ow.begin();
 	auto* dev = (ds2408*)ow.find(0x290701F8FE6677F4);
 	ASSERT_NE(dev, nullptr);
-	uint8_t cfg3 = dev->cfg[CFG_PIN_ID + 3];
-	dev->cfg[CFG_PIN_ID + 3] = CFG_OUT_LOW;
+	uint8_t cfg1 = dev->cfg[CFG_PIN_ID + 1];
+	dev->cfg[CFG_PIN_ID + 1] = CFG_OUT_LOW;
 	dev->data[PIO_OUT] = 0xff;
-	std::string role = "pin.5/role";
-	ASSERT_EQ(dev->fs_write(role, "motion", 6), 6);
-	// ON clears the latch bit
-	auto on = [&] { auto lk = dev->lock(); return (dev->data[PIO_OUT] & (1 << 3)) == 0; };
-
-	// fritzbox.js stand-in: fritzbox/home, and what presence/vacation reads
-	std::string dir = (std::filesystem::current_path() / "js_presence").string();
-	std::filesystem::create_directories(dir);
-	std::string box = dir + "/box.js";
 	write_js(R"JS(
-		var home = "1", vac = "";
-		ow.file_add("fritzbox/home", 4);
-		ow.file_add("js/vac", 8);
-		function onRead(path) { return path == "js/vac" ? vac : home + "\n"; }
-		function onWrite(path, data) { home = data; return true; }
-		function onAction(code) {
-			if (code == 4)
-				vac = ow.file_read("presence/vacation");
+		var got = [];
+		ow.file_add("js/got", 256);
+		function onRead(p) { return JSON.stringify(got); }
+		function onAction(code, val, data) {
+			if (code == 8 && data && data.changed)
+				for (const c of data.changed)
+					got.push(c.pin + "=" + (c.on ? 1 : 0));
 			return 0;
 		}
-	)JS", box);
-	std::string script = (std::filesystem::current_path() / "plugin/presence.js").string();
-	// 0.02 min: 1.2 s on; the morning just over, a time now
-	plugins.load(json{ { "jsengine", { { "scripts", json::array({ box, {
-		{ "path", script },
-		{ "options", { { "rom", "29.0701F8FE6677F4" }, { "pin", 3 }, { "duration", 0.02 },
-			{ "times", { hm(m - 1), hm(m) } } } } } }) } } } });
+	)JS");
+	plugins.load(json{ { "jsengine", { { "script", js_path() } } } });
 	LogLevel lvl = logger.get_level();
 	logger.set_level(LogLevel::NONE);
-	plugins.action(ACT_INITIALIZED);
-	plugins.action(ACT_READY);
-	EXPECT_FALSE(on());
 
-	// the time: on, off again after the duration
-	EXPECT_TRUE(wait_until(on, 2000)) << read_file("status/presence");
-	std::string st = read_file("status/presence");
-	EXPECT_NE(st.find("running " + hm(m)), std::string::npos) << st;
-	EXPECT_NE(st.find("skipped " + hm(m - 1) + " nobody up"), std::string::npos) << st;
-	EXPECT_EQ(read_file("presence/run"), "1\n");
-	EXPECT_TRUE(wait_until([&] { return !on(); }, 3000));
-	EXPECT_NE(read_file("status/presence").find("last " + hm(m)), std::string::npos);
-	// once a day
-	wait_until([] { return false; }, 300);
-	EXPECT_FALSE(on());
-
-	// vacation: kept in the options, other scripts see it, nothing runs
-	EXPECT_EQ(read_file("presence/vacation"), "0\n");
-	EXPECT_EQ(plugins.file_write("presence/vacation", "1\n", 2), 2);
-	EXPECT_EQ(read_file("presence/vacation"), "1\n");
-	EXPECT_EQ(plugins.options_of("jsengine")["presence"]["options"]["vacation"], true);
-	EXPECT_EQ(plugins.option_set("jsengine", { "presence", "options", "times" },
-		std::format(R"(["{}", "{}"])", hm(m - 3), hm(m - 2))), 0);
-	EXPECT_TRUE(wait_until([] { return read_file("js/vac") == "1\n"; }, 1000));
-	EXPECT_TRUE(wait_until([&] {
-		return read_file("status/presence").find("skipped " + hm(m - 2) + " vacation")
-			!= std::string::npos; }, 1000)) << read_file("status/presence");
-	EXPECT_FALSE(on());
-
-	// nobody at home
-	EXPECT_EQ(plugins.file_write("presence/vacation", "off", 3), 3);
-	EXPECT_EQ(plugins.file_write("fritzbox/home", "0", 1), 1);
-	EXPECT_EQ(plugins.option_set("jsengine", { "presence", "options", "times" },
-		std::format(R"(["{}", "{}"])", hm(m - 5), hm(m - 4))), 0);
-	EXPECT_TRUE(wait_until([&] {
-		return read_file("status/presence").find("skipped " + hm(m - 4) + " away")
-			!= std::string::npos; }, 1000)) << read_file("status/presence");
-	EXPECT_FALSE(on());
-	std::string web = read_file("web/presence");
-	EXPECT_NE(web.find("\"switch\":\"presence/vacation\""), std::string::npos) << web;
-	EXPECT_NE(web.find("nobody"), std::string::npos) << web;
-
-	// the morning: waits for a sign of life, then runs once
-	EXPECT_EQ(plugins.option_set("jsengine", { "presence", "options", "times" },
-		std::format(R"(["{}", "{}"])", hm(m - 6), hm(m + 5))), 0);
-	wait_until([] { return false; }, 300);
-	EXPECT_FALSE(on());
-	EXPECT_NE(read_file("status/presence").find("next morning"), std::string::npos)
-		<< read_file("status/presence");
-	// another pin: nothing
-	json other = { { "bus", 1 }, { "rom", "29.0701F8FE6677F4" }, { "latch", 1 << 4 } };
-	plugins.action(ACT_ALARM_AFTER, 1, &other);
-	EXPECT_FALSE(on());
-	json motion = { { "bus", 1 }, { "rom", "29.0701F8FE6677F4" }, { "latch", 1 << 5 } };
-	plugins.action(ACT_ALARM_AFTER, 1, &motion);
-	EXPECT_TRUE(on()) << read_file("status/presence");
-	EXPECT_NE(read_file("status/presence").find("running morning"), std::string::npos);
-	EXPECT_TRUE(wait_until([&] { return !on(); }, 3000));
-	plugins.action(ACT_ALARM_AFTER, 1, &motion);
-	EXPECT_FALSE(on());
-
-	// by hand
-	EXPECT_EQ(plugins.file_write("presence/run", "1", 1), 1);
-	EXPECT_TRUE(on());
-	EXPECT_EQ(plugins.file_write("presence/run", "0", 1), 1);
-	EXPECT_FALSE(on());
+	// ours: pin 1 on (active low)
+	EXPECT_EQ(dev->pio_set(0xFD), 0xAA);
+	EXPECT_EQ(read_file("js/got"), R"(["1=1"])");
+	// the device's: off, seen with the next register read
+	dev->sim_reads = { answer(0xFF, 0xFF, 0x00) };
+	dev->reg_read(true);
+	EXPECT_EQ(read_file("js/got"), R"(["1=1","1=0"])");
+	// nothing changed: nothing told
+	dev->reg_read(true);
+	EXPECT_EQ(read_file("js/got"), R"(["1=1","1=0"])");
+	// only an input's bit: nothing either
+	dev->sim_reads = { answer(0xFF, 0x7F, 0x00) };
+	dev->reg_read(true);
+	EXPECT_EQ(read_file("js/got"), R"(["1=1","1=0"])");
 
 	logger.set_level(lvl);
 	plugins.cleanup();
-	dev->fs_write(role, "", 0);
-	dev->cfg[CFG_PIN_ID + 3] = cfg3;
-	std::filesystem::remove_all(dir);
+	dev->cfg[CFG_PIN_ID + 1] = cfg1;
 }

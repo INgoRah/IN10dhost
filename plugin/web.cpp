@@ -1126,7 +1126,7 @@ public:
 				json row = json::object();
 				std::string label, value, path;
 				get(r, "label", label);
-				row["label"] = label;
+				row["label"] = std::move(label);
 				auto v = r.find("value");
 				if (v != r.end() && v->is_string())
 					row["value"] = *v;
@@ -1136,8 +1136,8 @@ public:
 				if (o != r.end() && o->is_boolean())
 					row["on"] = *o;
 				if (get(r, "switch", path) && !path.empty()) {
-					row["switch"] = path;
 					sw.insert(path);
+					row["switch"] = std::move(path);
 				}
 				rows.push_back(std::move(row));
 				if (rows.size() >= 64)

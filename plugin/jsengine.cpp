@@ -1181,8 +1181,12 @@ private:
 
 	/* Runs periodically while script code executes; a non zero return
 	   aborts it, which is what stops a runaway loop from hanging the
-	   whole daemon. */
-	static int js_interrupt(JSRuntime*, void* opaque)
+	   whole daemon. The first argument is the runtime in
+	   older quickjs-ng, the context in newer (0.18): a template, so
+	   JS_SetInterruptHandler() picks the one its JSInterruptHandler
+	   takes. */
+	template <typename RtOrCtx>
+	static int js_interrupt(RtOrCtx*, void* opaque)
 	{
 		JsEngine* self = (JsEngine*)opaque;
 

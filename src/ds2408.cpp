@@ -1038,39 +1038,50 @@ uint8_t ds2408::pio_set(uint8_t pio)
 		out_known = true;
 	if (r == 0xAA && data[PIO_OUT] != pio) {
 		uint8_t diff = data[PIO_OUT] ^ pio;
-		json changed = json::array();
 
 		data[PIO_OUT] = pio;
-		// the plain outputs that changed, with what they are, so a
-		// script can tell a light from a socket without its own table
-		for (int i = 0; i < 8; i++) {
-			if (!(diff & (1 << i)) || !pin_is_output(i) || cfg[CFG_PIN_ID + i] == CFG_OUT_PWM)
-				continue;
-			changed.push_back({
-				{"pin", i},
-				{"on", pin_is_on(i)},
-				{"name", pin_label(i)},
-				{"role", pin_role_str(pins[i].role)},
-				{"room", pins[i].room}
-			});
-			logger.event("output" +
-				Logger::kv("role", pin_role_str(pins[i].role)) +
-				Logger::kv("room", pins[i].room) +
-				Logger::kv("name", pin_label(i)) +
-				Logger::kv("dev", display_name()) +
-				Logger::kv("pin", std::to_string(i)) +
-				Logger::kv("on", pin_is_on(i) ? "1" : "0"));
-		}
-		// sent once the device is unlocked, see OwDev::notify_change()
-		notify_change(json{
-			{"bus", bus},
-			{"type", type},
-			{"rom", rom.c_str()},
-			{"pio", pio},
-			{"changed", changed}
-		});
+		out_changed(diff, false);
 	}
 	return r;
+}
+
+/* The outputs in diff are as data[PIO_OUT] says now, switched by us or
+   by the device itself: an "output" event line per plain output, and
+   ACT_DEV_CHANGE with the changed ones, so a script can tell a light
+   from a socket without its own table. Called under the device lock. */
+void ds2408::out_changed(uint8_t diff, bool by_device)
+{
+	json changed = json::array();
+
+	for (int i = 0; i < 8; i++) {
+		if (!(diff & (1 << i)) || !pin_is_output(i) || cfg[CFG_PIN_ID + i] == CFG_OUT_PWM)
+			continue;
+		changed.push_back({
+			{"pin", i},
+			{"on", pin_is_on(i)},
+			{"name", pin_label(i)},
+			{"role", pin_role_str(pins[i].role)},
+			{"room", pins[i].room}
+		});
+		logger.event("output" +
+			Logger::kv("role", pin_role_str(pins[i].role)) +
+			Logger::kv("room", pins[i].room) +
+			Logger::kv("name", pin_label(i)) +
+			Logger::kv("dev", display_name()) +
+			Logger::kv("pin", std::to_string(i)) +
+			Logger::kv("on", pin_is_on(i) ? "1" : "0"));
+	}
+	// the device's own: only when an output changed, not an input bit
+	if (by_device && changed.empty())
+		return;
+	// sent once the device is unlocked, see OwDev::notify_change()
+	notify_change(json{
+		{"bus", bus},
+		{"type", type},
+		{"rom", rom.c_str()},
+		{"pio", data[PIO_OUT]},
+		{"changed", changed}
+	});
 }
 
 /* Clears the reset flags (0x80, 0x88) of the status register: Write
@@ -1274,6 +1285,11 @@ uint8_t ds2408::reg_read(bool latch_reset)
 			out_known = false;
 		} else if (!wdt_pending) {
 			out_known = true;
+			// the device switched an output itself (its own button,
+			// a timer): told like one we switched. Not after a reset,
+			// that is the watchdog's to restore
+			if (prev_known && data[PIO_OUT] != prev_out)
+				out_changed(data[PIO_OUT] ^ prev_out, true);
 		}
 	}
 
