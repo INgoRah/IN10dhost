@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1f2933">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="in10d">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>IN10d</title>
+<style>
+:root {
+	--bg: #f3f4f6; --card: #fff; --fg: #1f2933; --muted: #6b7280;
+	--line: #e5e7eb; --on: #f59e0b; --heat: #ef4444; --ok: #10b981;
+}
+@media (prefers-color-scheme: dark) {
+	:root { --bg: #111827; --card: #1f2933; --fg: #f3f4f6; --muted: #9ca3af; --line: #374151; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: .75rem;
+	padding: .75rem 1rem; background: var(--card); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 1.1rem; margin: 0; }
+nav { display: flex; flex: 1; justify-content: center; gap: .25rem; }
+nav button.tab { border: 0; background: none; color: var(--muted); padding: .4rem .7rem; border-radius: .5rem; }
+nav button.tab[aria-selected="true"] { background: var(--bg); color: var(--fg); font-weight: 600; }
+#conn { width: .6rem; height: .6rem; border-radius: 50%; background: var(--muted); }
+#conn.live { background: var(--ok); }
+header button { font: inherit; padding: .4rem .8rem; border-radius: .5rem; border: 1px solid var(--line);
+	background: var(--bg); color: var(--fg); cursor: pointer; }
+main[hidden] { display: none; }
+main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); }
+.room { background: var(--card); border-radius: .75rem; padding: 1rem; border: 1px solid var(--line); }
+.room h2 { display: flex; align-items: baseline; margin: 0 0 .5rem; font-size: 1.05rem; text-transform: capitalize; }
+.room h2 .t { margin-left: auto; font-size: 1.6rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.room h2 .h { margin-left: .5rem; color: var(--muted); font-size: .95rem; font-weight: normal; }
+.big { font-size: 2.4rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.sub { color: var(--muted); font-size: .9rem; }
+.power .now { display: flex; align-items: baseline; gap: .75rem; margin: .25rem 0 .5rem; }
+.row { display: flex; align-items: center; gap: .6rem; padding: .45rem 0; border-top: 1px solid var(--line); }
+.row .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .v { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ic { width: 1.4rem; text-align: center; opacity: .35; }
+.on .ic { opacity: 1; }
+.sw { position: relative; width: 3rem; height: 1.7rem; border-radius: 1rem; border: 0; padding: 0;
+	background: var(--line); cursor: pointer; transition: background .15s; flex: none; }
+.sw::after { content: ""; position: absolute; top: .2rem; left: .2rem; width: 1.3rem; height: 1.3rem;
+	border-radius: 50%; background: #fff; transition: left .15s; box-shadow: 0 1px 2px #0004; }
+.on .sw { background: var(--on); }
+.on.heating .sw { background: var(--heat); }
+.on .sw::after { left: 1.5rem; }
+.sw:disabled { opacity: .5; }
+.row.pwm { flex-wrap: wrap; }
+.row.pwm .v { min-width: 3rem; text-align: right; }
+.lvl { flex: 1 1 100%; margin: .35rem 0 .1rem; accent-color: var(--on); height: 1.6rem; }
+.heating .lvl { accent-color: var(--heat); }
+.dot { width: .7rem; height: .7rem; border-radius: 50%; background: var(--line); flex: none; }
+.on .dot { background: var(--on); }
+.stale { opacity: .5; }
+#err { display: none; margin: 1rem; padding: .75rem 1rem; border-radius: .5rem; background: var(--heat); color: #fff; }
+.empty { color: var(--muted); padding: 2rem 1rem; }
+.weather .now { display: flex; align-items: center; gap: .75rem; margin: .25rem 0 .75rem; }
+.weather .sky { font-size: 2.6rem; line-height: 1; }
+.weather .temp { font-size: 2.4rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.weather .mm { color: var(--muted); font-variant-numeric: tabular-nums; }
+.weather .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: .5rem; text-align: center; }
+.weather .grid div { padding: .4rem 0; border-top: 1px solid var(--line); }
+.weather .grid b { display: block; font-variant-numeric: tabular-nums; }
+.weather .grid small { color: var(--muted); font-size: .8rem; }
+.weather .when { margin-left: auto; color: var(--muted); font-size: .8rem; font-weight: normal; }
+</style>
+</head>
+<body>
+<header>
+	<span id="conn" title="connection"></span>
+	<h1>in10d</h1>
+	<nav role="tablist">
+		<button class="tab" role="tab" data-tab="home" type="button">Home</button>
+		<button class="tab" role="tab" data-tab="rooms" type="button">Rooms</button>
+	</nav>
+	<button id="alloff" type="button" title="All lights off">All off</button>
+</header>
+<div id="err"></div>
+<main id="home" role="tabpanel"><p class="empty">Loading…</p></main>
+<main id="rooms" role="tabpanel" hidden></main>
+<script>
+"use strict";
+const ICON = { light: "💡", heating: "🔥", socket: "🔌", fan: "🌀", blind: "🪟",
+	motion: "🏃", contact: "🚪", button: "🔘" };
+const $rooms = document.getElementById("rooms");
+const $home = document.getElementById("home");
+const $conn = document.getElementById("conn");
+const $err = document.getElementById("err");
+
+function el(tag, cls, text) {
+	const e = document.createElement(tag);
+	if (cls) e.className = cls;
+	if (text !== undefined) e.textContent = text;
+	return e;
+}
+
+function fmtTemp(t) {
+	return t === null || t === undefined ? "–" : t.toFixed(1) + " °C";
+}
+
+function showError(msg) {
+	$err.textContent = msg;
+	$err.style.display = msg ? "block" : "none";
+}
+
+async function post(path, body) {
+	try {
+		const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body) });
+		if (!r.ok) throw new Error(r.status + " " + r.statusText);
+		showError("");
+	} catch (e) {
+		showError("Switching failed: " + e.message);
+		refresh();
+		return;
+	}
+	if (!live) refresh();
+}
+
+function outputRow(o) {
+	const row = el("div", "row " + o.role + (o.on ? " on" : ""));
+	row.append(el("span", "ic", ICON[o.role] || "•"), el("span", "n", o.name));
+	const sw = el("button", "sw");
+	sw.type = "button";
+	sw.setAttribute("role", "switch");
+	sw.setAttribute("aria-checked", o.on);
+	sw.setAttribute("aria-label", o.name);
+	sw.onclick = () => {
+		sw.disabled = true;
+		row.classList.toggle("on");
+		post("/api/pin", { rom: o.rom, pin: o.pin, on: !o.on });
+	};
+	row.append(sw);
+	return row;
+}
+
+// a PWM output: a slider, 0 is off; sent when let go
+function levelRow(o) {
+	const row = el("div", "row pwm " + o.role + (o.level > 0 ? " on" : ""));
+	const val = el("span", "v", o.level + " %");
+	row.append(el("span", "ic", ICON[o.role] || "•"), el("span", "n", o.name), val);
+	const s = el("input", "lvl");
+	s.type = "range";
+	s.min = 0;
+	s.max = 100;
+	s.step = 5;
+	s.value = o.level;
+	s.setAttribute("aria-label", o.name);
+	s.oninput = () => {
+		dragging = true;
+		val.textContent = s.value + " %";
+		row.classList.toggle("on", s.value > 0);
+	};
+	s.onchange = () => {
+		dragging = false;
+		post("/api/pin", { rom: o.rom, pin: o.pin, level: Number(s.value) });
+		if (pending) { const p = pending; pending = null; render(p); }
+	};
+	row.append(s);
+	return row;
+}
+
+function inputRow(i) {
+	const row = el("div", "row " + i.role + (i.on ? " on" : ""));
+	row.append(el("span", "ic", ICON[i.role] || "•"), el("span", "n", i.name), el("span", "dot"));
+	return row;
+}
+
+function fmtHum(h) {
+	return h === null || h === undefined ? "" : h + " %";
+}
+
+function tempRow(t) {
+	const row = el("div", "row" + (t.stale ? " stale" : ""));
+	const v = fmtTemp(t.temp) + (t.hum !== null && t.hum !== undefined ? " · " + fmtHum(t.hum) : "");
+	row.append(el("span", "ic on", "🌡"), el("span", "n", t.name), el("span", "v", v));
+	return row;
+}
+
+function fmtPower(w) {
+	if (w === null || w === undefined) return "–";
+	return w >= 1000 ? (w / 1000).toFixed(2) + " kW" : w + " W";
+}
+
+function fmtEnergy(wh) {
+	return (wh / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 }) + " kWh";
+}
+
+function powerCard(meters) {
+	const card = el("section", "room power");
+	card.append(el("h2", null, "Power"));
+	const known = meters.filter(m => m.power !== null);
+	const now = el("div", "now");
+	now.append(el("span", "big", known.length ? fmtPower(known.reduce((a, m) => a + m.power, 0)) : "–"),
+		el("span", "sub", "total " + fmtEnergy(meters.reduce((a, m) => a + m.total, 0))));
+	card.append(now);
+	// several meters: each on its own
+	if (meters.length > 1)
+		for (const m of meters) {
+			const row = el("div", "row");
+			row.append(el("span", "ic on", "⚡"), el("span", "n", m.name),
+				el("span", "v", fmtPower(m.power) + "  " + fmtEnergy(m.total)));
+			card.append(row);
+		}
+	return card;
+}
+
+// "lo – hi", one value when they are the same
+function range(vals, fmt) {
+	const lo = Math.min(...vals), hi = Math.max(...vals);
+	return lo === hi ? fmt(lo) : fmt(lo) + " – " + fmt(hi);
+}
+
+const roomName = r => r.name ? r.name[0].toUpperCase() + r.name.slice(1) : "Other";
+
+// what is on in the house, and the range of the rooms' climate
+function houseCard(rooms) {
+	const card = el("section", "room");
+	card.append(el("h2", null, "House"));
+	const on = role => rooms.flatMap(r => r.outputs.filter(o => o.role === role && o.on)
+		.map(o => roomName(r) + " " + o.name + (o.pwm ? " " + o.level + " %" : "")));
+	for (const [role, label] of [["light", "Lights on"], ["heating", "Heating on"]]) {
+		const list = on(role);
+		const row = el("div", "row " + role + (list.length ? " on" : ""));
+		row.append(el("span", "ic", ICON[role]), el("span", "n", label + " (" + list.length + ")"));
+		card.append(row);
+		if (list.length) {
+			const names = el("div", "sub", list.join(", "));
+			names.style.padding = "0 0 .45rem 2rem";
+			card.append(names);
+		}
+	}
+	const temps = rooms.flatMap(r => r.temps).filter(t => t.temp !== null && !t.stale);
+	const hums = temps.filter(t => t.hum !== null && t.hum !== undefined).map(t => t.hum);
+	if (temps.length) {
+		const ts = temps.map(t => t.temp);
+		const row = el("div", "row on");
+		row.append(el("span", "ic", "🌡"), el("span", "n", "Indoors"),
+			el("span", "v", range(ts, fmtTemp)));
+		card.append(row);
+	}
+	if (hums.length) {
+		const row = el("div", "row on");
+		row.append(el("span", "ic", "💧"), el("span", "n", "Humidity"),
+			el("span", "v", range(hums, fmtHum)));
+		card.append(row);
+	}
+	return card;
+}
+
+// outputs by role: lights first, then heating, then the rest
+const ORDER = ["light", "heating", "blind", "fan", "socket"];
+const byRole = (a, b) => ORDER.indexOf(a.role) - ORDER.indexOf(b.role) || a.name.localeCompare(b.name);
+
+function num(v, unit) {
+	return v === null || v === undefined ? "–" : v + unit;
+}
+
+// the sky from today's rain and sunshine
+function sky(w) {
+	if (w.rain_prob >= 50 || w.rain >= 1) return "🌧️";
+	if (w.sun >= 50) return "☀️";
+	if (w.sun >= 20) return "⛅";
+	return "☁️";
+}
+
+function weatherCard(w) {
+	const card = el("section", "room weather");
+	const h = el("h2", null, "Weather");
+	// weather.js runs but has no values: waiting, or why it failed
+	if (w.tmin === undefined) {
+		card.append(h, el("p", "sub", w.status || "no data"));
+		return card;
+	}
+	if (w.fetched) h.append(el("span", "when", "updated " + w.fetched));
+	card.append(h);
+	const now = el("div", "now");
+	now.append(el("span", "sky", sky(w)), el("span", "temp", fmtTemp(w.temp)),
+		el("span", "mm", "↓ " + fmtTemp(w.tmin) + "  ↑ " + fmtTemp(w.tmax)));
+	card.append(now);
+	const grid = el("div", "grid");
+	for (const [label, v] of [["rain", num(w.rain, " mm")], ["chance", num(w.rain_prob, " %")],
+			["sun", num(w.sun, " %")]]) {
+		const c = el("div");
+		c.append(el("b", null, v), el("small", null, label));
+		grid.append(c);
+	}
+	card.append(grid);
+	return card;
+}
+
+// while a slider is moved, updates wait: a new card would take it away
+let dragging = false;
+let pending = null;
+
+function render(state) {
+	if (dragging) {
+		pending = state;
+		return;
+	}
+	$home.replaceChildren();
+	if (state.weather) $home.append(weatherCard(state.weather));
+	if (state.meters && state.meters.length) $home.append(powerCard(state.meters));
+	$home.append(houseCard(state.rooms));
+	$rooms.replaceChildren();
+	if (!state.rooms.length) {
+		$rooms.append(el("p", "empty", "No pins with a role and no sensors yet."));
+		return;
+	}
+	for (const r of state.rooms) {
+		const card = el("section", "room");
+		const h = el("h2", null, r.name || "Other");
+		// one sensor in a room is the room's temperature and humidity
+		if (r.temps.length === 1) {
+			h.append(el("span", "t", fmtTemp(r.temps[0].temp)));
+			if (r.temps[0].hum !== null && r.temps[0].hum !== undefined)
+				h.append(el("span", "h", "💧 " + fmtHum(r.temps[0].hum)));
+		}
+		card.append(h);
+		r.outputs.sort(byRole).forEach(o => card.append(o.pwm ? levelRow(o) : outputRow(o)));
+		r.inputs.forEach(i => card.append(inputRow(i)));
+		if (r.temps.length > 1) r.temps.forEach(t => card.append(tempRow(t)));
+		$rooms.append(card);
+	}
+}
+
+async function refresh() {
+	try {
+		const r = await fetch("/api/state");
+		render(await r.json());
+	} catch (e) {
+		showError("No connection: " + e.message);
+	}
+}
+
+// live updates; without them (an old browser, a proxy) poll
+let live = false;
+function connect() {
+	// at once, and every few seconds while there are no live updates
+	refresh();
+	setInterval(() => { if (!live) refresh(); }, 5000);
+	if (!window.EventSource) return;
+	const es = new EventSource("/api/events");
+	es.onopen = () => { live = true; $conn.classList.add("live"); showError(""); };
+	es.onmessage = ev => render(JSON.parse(ev.data));
+	es.onerror = () => { live = false; $conn.classList.remove("live"); };
+}
+
+// the tab in the address (#rooms), so a reload or a home screen
+// shortcut keeps it
+function showTab() {
+	const tab = location.hash === "#rooms" ? "rooms" : "home";
+	$home.hidden = tab !== "home";
+	$rooms.hidden = tab !== "rooms";
+	for (const b of document.querySelectorAll("nav .tab"))
+		b.setAttribute("aria-selected", b.dataset.tab === tab);
+}
+for (const b of document.querySelectorAll("nav .tab"))
+	b.onclick = () => { history.replaceState(null, "", "#" + b.dataset.tab); showTab(); };
+window.onhashchange = showTab;
+showTab();
+
+document.getElementById("alloff").onclick = () => post("/api/role", { role: "light", on: false });
+connect();
+</script>
+</body>
+</html>

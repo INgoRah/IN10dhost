@@ -807,7 +807,12 @@ static int fs_write(const char* path_in, const char* buf, size_t size,
 				plugins.reload();
 				return size;
 			}
-			logger.warn("plugins: unknown command '" + cmd + "', expected rm or reload");
+			// a whole new config, as data.json would hand it over
+			if (!cmd.empty() && cmd.front() == '{') {
+				int r = plugins.config_replace(pname, cmd);
+				return r == 0 ? (int)size : r;
+			}
+			logger.warn("plugins: unknown command '" + cmd + "', expected rm, reload or a JSON object");
 			return -EINVAL;
 		}
 	}
@@ -885,24 +890,31 @@ static int fs_mkdir(const char* path, mode_t)
 }
 
 /* Unloading: "rmdir /settings/plugins/<name>" (rm -r), or unlink for
-   what was "rm <name>" while the entry was a file. Nothing else in this
-   filesystem is removable. */
+   what was "rm <name>" while the entry was a file. Below a plugin it is
+   up to the plugin, see Plugin::option_remove() (a script of the
+   jsengine). Nothing else in this filesystem is removable. */
+static int plugin_rm(const char* path)
+{
+	string pname;
+	std::vector<string> rest;
+
+	if (!plugin_split(path, pname, rest))
+		return -EPERM;
+	if (rest.empty())
+		return plugin_remove(pname);
+	if (rest.size() == 1 && rest[0] == "config")
+		return -EPERM;
+	return plugins.option_remove(pname, rest);
+}
+
 static int fs_rmdir(const char* path)
 {
-	string pname = plugin_name(path);
-
-	if (pname.empty())
-		return -EPERM;
-	return plugin_remove(pname);
+	return plugin_rm(path);
 }
 
 static int fs_unlink(const char* path)
 {
-	string pname = plugin_name(path);
-
-	if (pname.empty())
-		return -EPERM;
-	return plugin_remove(pname);
+	return plugin_rm(path);
 }
 
 /* touch() sets the timestamps right after opening the file; without

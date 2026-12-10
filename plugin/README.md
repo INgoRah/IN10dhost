@@ -35,6 +35,15 @@ echo reload > /mnt/1wire/settings/plugins/example/config   # reload all plugins
 echo rm      > /mnt/1wire/settings/plugins/example/config  # same as rmdir
 ```
 
+A JSON object written to `config` replaces the plugin's whole config,
+as if it came from `data.json`, e.g. every script of the jsengine at
+once:
+
+```sh
+echo '{"scripts": ["/opt/lib/in10dfs/astro.js", "/opt/lib/in10dfs/weather.js"]}' \
+    > /mnt/1wire/settings/plugins/jsengine/config
+```
+
 `touch` on a name that is not loaded yet loads it; on one that already
 exists it reloads. Reloading only does real work when something
 changed: the loader keeps a content hash of each `.so`, so a redeploy
@@ -45,7 +54,20 @@ Touching one of its settings reloads nothing.
 
 `jsengine` does not need this for its scripts: it notices an edited
 script by itself, see below. Its scripts are directories of their own,
-see [script options](#script-options).
+see [script options](#script-options), and can be added and stopped
+while it runs:
+
+```sh
+echo /opt/lib/in10dfs/weather.js > /mnt/1wire/settings/plugins/jsengine/add
+rmdir /mnt/1wire/settings/plugins/jsengine/weather     # stop it again
+```
+
+An added script starts at once, at the end of the list, and gets
+`ACT_INITIALIZED` and `ACT_READY` like one that was reloaded. The path
+has to be absolute; a script that is in the list already is refused
+(`File exists`). Its options are set afterwards below
+`jsengine/<name>/options/`. Both change the config, which is kept
+once it is saved (`settings/save`).
 
 Plugins listed in the config file (`data.json`) are loaded at startup:
 
@@ -120,6 +142,7 @@ Available to scripts:
 | `ow.is_dark([room])` | the flag in effect: the astro flag, or for a room its own while it has one |
 | `ow.file_add(path, size)` | add a file to the file system, e.g. `"status/my_stuff"`, true when it could be added (see [Files](#files)) |
 | `ow.file_remove(path)` | remove one of the script's files again |
+| `ow.http_get(url, cb)` | fetch an `http://` or `https://` URL in the background; `cb(status, body)` gets the HTTP status and the answer (at most 512 KB), or `0` and the error text when it failed (15 s timeout). The callback comes with one of the next events, within about a second of the answer, under the usual 200 ms limit. `true` when queued, `false` with 8 requests pending already or without libcurl at build time. A reload of the script drops its pending callbacks |
 
 An unknown role throws a `RangeError`. For an input `on` is its sensed
 level, for an output whether it is on.
@@ -196,6 +219,14 @@ forever.
   today's times. Calculated, no network needed.
 - [scary-door.js](scary-door.js): a pulse on an owSlave's extended port
   when a door contact opens
+- [weather.js](weather.js): today's minimum and maximum, the
+  temperature now, rain and sunshine from Open-Meteo (free, no key) in
+  `weather/tmin`, `tmax`, `temp`, `rain`, `rain_prob`, `sun`, `clouds`
+  and `status/weather`. Fetched at fixed times (`times`, default
+  04:30 07:00 10:00 13:00 16:00 19:00; 04:30 always) and once at the
+  start, a failed fetch again every 10 minutes; with `iobroker` set also pushed there
+  through simple-api. Logs an event line per reading. Options in the
+  script's header, needs `ow.http_get()`
 
 Running scripts needs `libqjs0` installed on the target (it is in
 `trixie-backports` for Debian 13). Without quickjs at build time the
@@ -373,6 +404,108 @@ retried a few times and then dropped with a warning in the log.
 To get device problems in Telegram, load [warnings.js](warnings.js) with
 the jsengine: `crc_failed` goes out at once, the noisier `crc` at most
 once per device and ten minutes, with a count of the repeats.
+
+## web
+
+A small web page for phone and desktop: a card per room with its
+lights, heating and other outputs to switch (a slider 0..100 % for a
+PWM output), its inputs (motion, contacts), its temperature and
+humidity, plus "all lights off". Two
+tabs: "Home" for the whole house, "Rooms" for the room cards (the tab
+is kept in the address, `#rooms`). Home shows:
+
+- the weather, with [weather.js](weather.js) running: the temperature
+  now, today's minimum and maximum, rain, the chance of rain and
+  sunshine (read from `status/weather` every 10 s)
+- the power now and the energy counted, with a power meter (the
+  Arduino on I2C, `ard_i2c`). The power is worked out from the time
+  between two impulses (2 Wh each) and capped by the time since the
+  last one, so it falls when no impulse comes
+- what is on: the lights and the heating, and the range of the indoor
+  temperatures and humidity
+
+Humidity is shown for sensors that send it (owSlave); a real DS18B20
+has none. Nothing is
+generated: the page is built from the roles and rooms of the pins and
+the rooms of the sensors as they are when it is loaded, a room set
+later shows up on the next update. Changes reach open pages at once as
+server-sent events, temperatures within ten seconds.
+
+```json
+"web": { "port": 8080, "bind": "", "root": "/usr/share/in10dfs/web", "auth": "",
+         "cert": "", "key": "" }
+```
+
+All of it is optional. `bind` is an address to listen on, empty for
+all; `auth` is `user:password` for HTTP basic auth. Anyone who reaches
+the port can switch, so keep it in the LAN or set `auth` (it is
+readable below `settings/plugins/web/` like every plugin setting).
+Without HTTPS the password goes over the network readable.
+
+### HTTPS
+
+With `cert` and `key` (PEM files) the port speaks HTTPS only. If they
+cannot be loaded the plugin does not start, it never falls back to
+plain HTTP; the reason is in the log. Needs OpenSSL at build time.
+
+For the LAN without a domain, [web-cert.sh](web-cert.sh) makes a small
+CA of its own and a certificate for the board's name, `<name>.local`
+and its IPv4 addresses:
+
+```sh
+sudo /usr/share/doc/in10dfs/scripts/web-cert.sh      # or: web-cert.sh in10d 192.168.1.20
+```
+
+```json
+"web": { "port": 8443, "cert": "/etc/in10d/web/web.crt", "key": "/etc/in10d/web/web.key" }
+```
+
+Then install `/etc/in10d/web/ca.crt` (never `ca.key`) on each phone.
+The plugin can hand it out itself over plain HTTP:
+
+```json
+"web": { "port": 8443, "cert": "/etc/in10d/web/web.crt", "key": "/etc/in10d/web/web.key",
+         "http_port": 8080, "ca": "/etc/in10d/web/ca.crt" }
+```
+
+Open `http://<board>:8080/` on the phone: a page to download the
+certificate, how to install it and its SHA-256 fingerprint, then a
+button to the HTTPS page. That port serves nothing else, every other
+path is redirected to HTTPS, and it is only opened together with
+HTTPS. A plain download can be swapped on its way, so compare the
+fingerprint the phone shows (Android while installing, iOS in the
+profile's details) with the one `web-cert.sh` printed on the board.
+Set `http_port` back to 0 once the phones are done. The CA is limited to exactly these names and
+addresses, a phone that trusts it trusts nothing else because of it.
+The board needs a fixed address (a DHCP reservation), the page is
+opened as `https://<name or address>:8443/`. Run the script again
+before `web.crt` runs out (825 days) and touch
+`/mnt/1wire/settings/plugins/web`: the CA stays, the phones need
+nothing new.
+
+A pin shows up with a role (`light`, `heating`, ...) and is in the
+card of its room; pins and sensors without a room are under "Other".
+A sensor gets its room with `echo kitchen > /mnt/1wire/<rom>/room`.
+
+The API, for anything else that wants it:
+
+| request | |
+|---|---|
+| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js |
+| `GET /api/events` | the same as server-sent events, on every change |
+| `POST /api/pin` | `{"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}`, outputs with a role only; a PWM output also `{"rom": ..., "pin": 3, "level": 40}` (0..100) |
+| `POST /api/role` | `{"role": "light", "on": false}`, every output of that role |
+
+The page is [web/index.html](../web/index.html), no framework; any
+other file in `root` is served as well. With its
+[manifest](../web/manifest.webmanifest) and home icon it can be put on
+a phone's home screen and opens like an app, without the browser bar.
+iOS (Safari, "Add to Home Screen") does that over plain HTTP as well;
+Chrome on Android installs a real app only over HTTPS with a trusted
+certificate (see above), over HTTP "Add to Home screen" gives a
+shortcut that opens in the browser. The
+manifest and icons are served without `auth`, browsers fetch them
+without credentials.
 
 ## Script options
 

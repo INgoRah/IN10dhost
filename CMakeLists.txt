@@ -155,6 +155,12 @@ if(TESTING)
         test/fw.cpp
     )
     set(test GTest::gtest_main)
+    # a TLS client for the web plugin's HTTPS test
+    find_package(OpenSSL)
+    if(OPENSSL_FOUND)
+        target_compile_definitions(in10dfs PRIVATE WEB_TLS=1)
+        target_link_libraries(in10dfs PRIVATE OpenSSL::SSL)
+    endif()
 
     gtest_discover_tests(in10dfs)
 else()
@@ -222,3 +228,8 @@ install(TARGETS in10dfs
 )
 
 
+
+# the page of the web plugin (plugin/web.cpp), its "root"
+install(DIRECTORY web/
+   DESTINATION /usr/share/in10dfs/web
+)

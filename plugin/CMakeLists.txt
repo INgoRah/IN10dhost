@@ -11,6 +11,10 @@ pkg_check_modules(QJS qjs)
 # libcurl is optional too: without it only the telegram plugin is skipped
 find_package(CURL)
 
+# OpenSSL is optional as well: without it the web plugin serves plain
+# HTTP only and refuses to start when a cert is configured
+find_package(OpenSSL)
+
 file(GLOB PLUGIN_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
 if(NOT CURL_FOUND)
@@ -62,6 +66,16 @@ foreach(SOURCE_FILE ${PLUGIN_SOURCES})
         target_include_directories(${PLUGIN_NAME} PRIVATE ${QJS_INCLUDE_DIRS})
         target_link_directories(${PLUGIN_NAME} PRIVATE ${QJS_LIBRARY_DIRS})
         target_link_libraries(${PLUGIN_NAME} PRIVATE ${QJS_LIBRARIES})
+        # ow.http_get()
+        if(CURL_FOUND)
+            target_compile_definitions(${PLUGIN_NAME} PRIVATE JS_HTTP=1)
+            target_link_libraries(${PLUGIN_NAME} PRIVATE CURL::libcurl)
+        endif()
+    endif()
+
+    if(PLUGIN_NAME STREQUAL "web" AND OPENSSL_FOUND)
+        target_compile_definitions(${PLUGIN_NAME} PRIVATE WEB_TLS=1)
+        target_link_libraries(${PLUGIN_NAME} PRIVATE OpenSSL::SSL)
     endif()
 
     if(PLUGIN_NAME STREQUAL "telegram")

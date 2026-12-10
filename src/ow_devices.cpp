@@ -614,6 +614,51 @@ std::vector<PinInfo> OwDevices::pins(PinRole role)
 	return out;
 }
 
+std::vector<TempInfo> OwDevices::temps()
+{
+	std::vector<TempInfo> out;
+
+	for (int bus = 0; bus < bus_count(); bus++) {
+		for (OwDev* dev : list_devices(bus)) {
+			auto* d = dynamic_cast<ds1820*>(dev);
+			if (!d)
+				continue;
+			TempInfo t;
+			t.rom = d->rom;
+			t.name = d->display_name();
+			{
+				auto lk = d->lock();
+				t.room = d->room;
+			}
+			t.ok = d->temp_get(t.temp);
+			if (!d->hum_get(t.hum))
+				t.hum = -1;
+			t.stale = d->stale;
+			out.push_back(std::move(t));
+		}
+	}
+	return out;
+}
+
+std::vector<MeterInfo> OwDevices::meters()
+{
+	std::vector<MeterInfo> out;
+
+	for (int bus = 0; bus < bus_count(); bus++) {
+		for (OwDev* dev : list_devices(bus)) {
+			auto* d = dynamic_cast<Ard_i2c*>(dev);
+			if (!d)
+				continue;
+			MeterInfo m;
+			m.rom = d->rom;
+			m.name = d->display_name();
+			m.seen = d->meter_get(m.power, m.total);
+			out.push_back(std::move(m));
+		}
+	}
+	return out;
+}
+
 std::vector<PinInfo> OwDevices::room_pins(const std::string& room)
 {
 	std::vector<PinInfo> out;

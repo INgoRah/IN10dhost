@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- full bleed: the launcher cuts its own shape, the house stays in the safe zone -->
+  <rect width="512" height="512" fill="#1f2933"/>
+  <path d="M256 128 L384 240 H352 V376 H288 V296 H224 V376 H160 V240 H128 Z"
+        fill="#f59e0b" stroke="#f59e0b" stroke-width="16" stroke-linejoin="round"/>
+</svg>

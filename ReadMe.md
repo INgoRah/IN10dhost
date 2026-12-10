@@ -384,6 +384,14 @@ saved. From the jsengine: `ow.dark_set(dark, room)`,
 `ow.role_switch()`, and a ds2408's change event names the role and room
 of every output that changed (see `plugin/README.md`).
 
+A sensor has a room of its own, e.g. a ds1820, so the
+[web page](plugin/README.md#web) can show its temperature with the
+room's lights. Same rules as a pin's room:
+
+```sh
+echo kitchen > /mnt/1wire/28.0501FAFE6677A0/room
+```
+
 ## mode: soft
  - no reading of any device status or config
  - no initialization of any device setting (thresholds, brightness, etc.)

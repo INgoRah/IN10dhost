@@ -1230,6 +1230,71 @@ TEST_F(FsTest, PluginWriteErrors) {
 
 // The scripts of the scripting plugin are directories of their own
 // below it, with the options of the config as files.
+// scripts added and stopped at runtime, a whole config written as JSON
+TEST_F(FsTest, PluginScriptAddRemove) {
+	if (!std::filesystem::exists(exec_path() / "libjsengine.so"))
+		GTEST_SKIP() << "built without quickjs";
+	struct stat st;
+	char buf[64];
+	auto wr = [](const char* path, const std::string& s) {
+		return fs_ops.write(path, s.c_str(), s.size(), 0, nullptr);
+	};
+	std::string a = (std::filesystem::current_path() / "base_test.js").string();
+	std::string b = (std::filesystem::current_path() / "add_test.js").string();
+	std::ofstream(a) << "function onAction(c) { return c == 3 ? 1 : 0; }\n";
+	std::ofstream(b) << R"JS(
+		function onRead(p) { return "yes"; }
+		function onAction(c) {
+			if (c == 2)
+				ow.file_add("js/added", 8);
+			return c == 3 ? 10 : 0;
+		}
+	)JS";
+
+	plugins.remove("jsengine");
+	plugins.load(json{ { "jsengine", { { "script", a } } } });
+	plugins.action(ACT_INITIALIZED);
+	EXPECT_EQ(plugins.action(ACT_READY), 1);
+
+	// "add" is a file; a path written to it starts that script, which
+	// gets the start-up events it missed (its file is there)
+	ASSERT_EQ(fs_ops.getattr("/settings/plugins/jsengine/add", &st, nullptr), 0);
+	EXPECT_TRUE(S_ISREG(st.st_mode));
+	EXPECT_EQ(wr("/settings/plugins/jsengine/add", b + "\n"), (int)b.size() + 1);
+	EXPECT_EQ(plugins.action(ACT_READY), 11);
+	EXPECT_EQ(plugins.file_read("js/added", buf, sizeof(buf)), 3);
+	EXPECT_EQ(plugins.config_of("jsengine")["scripts"].size(), 2u);
+	EXPECT_EQ(fs_ops.getattr("/settings/plugins/jsengine/add_test", &st, nullptr), 0);
+	// once only, an existing file, an absolute path
+	EXPECT_EQ(wr("/settings/plugins/jsengine/add", b), -EEXIST);
+	EXPECT_EQ(wr("/settings/plugins/jsengine/add", "/no/such.js"), -ENOENT);
+	EXPECT_EQ(wr("/settings/plugins/jsengine/add", "add_test.js"), -ENOENT);
+
+	// rmdir stops it, its files go with it
+	EXPECT_EQ(fs_ops.rmdir("/settings/plugins/jsengine/add_test"), 0);
+	EXPECT_EQ(plugins.action(ACT_READY), 1);
+	EXPECT_LT(plugins.file_read("js/added", buf, sizeof(buf)), 0);
+	EXPECT_EQ(plugins.config_of("jsengine"), (json{ { "script", a } }));
+	EXPECT_EQ(fs_ops.rmdir("/settings/plugins/jsengine/add_test"), -ENOENT);
+	EXPECT_EQ(fs_ops.unlink("/settings/plugins/jsengine/base_test/path"), -EPERM);
+	// nothing below another plugin can be removed
+	plugins.load(json{ { "example", json::object() } });
+	EXPECT_EQ(fs_ops.unlink("/settings/plugins/example/enabled"), -EPERM);
+	plugins.remove("example");
+
+	// a JSON object written to config replaces the whole config
+	EXPECT_EQ(wr("/settings/plugins/jsengine/config", "{\"script\": \"" + b + "\"}\n"),
+		(int)b.size() + 15);
+	EXPECT_EQ(plugins.action(ACT_READY), 10);
+	EXPECT_EQ(wr("/settings/plugins/jsengine/config", "{bad"), -EINVAL);
+	EXPECT_EQ(wr("/settings/plugins/jsengine/config", "[1]"), -EINVAL);
+	EXPECT_EQ(plugins.action(ACT_READY), 10);
+
+	plugins.remove("jsengine");
+	std::filesystem::remove(a);
+	std::filesystem::remove(b);
+}
+
 TEST_F(FsTest, PluginScriptOptions) {
 	if (!std::filesystem::exists(exec_path() / "libjsengine.so"))
 		GTEST_SKIP() << "built without quickjs";
@@ -3598,7 +3663,7 @@ TEST_F(FsTest, StaleDevice) {
 	ow.dev_poll();
 	EXPECT_NE(dev->last_poll, before);
 	dev->poll_interval = 0;
-	memset(buf, 0, sizeof(buf));
+	// nothing stale left: an empty file
 	EXPECT_EQ(fs_ops.read("/status/stale", buf, sizeof(buf), 0, nullptr), 0);
 
 	// a search that finds it takes it back - the simulated bus has it
@@ -3675,4 +3740,47 @@ TEST_F(FsTest, UnplugDevice) {
 		EXPECT_EQ(fs_ops.write("/settings/unplug", bad, strlen(bad), 0, nullptr), -EINVAL) << bad;
 
 	plugins.remove("faulty");
+}
+
+// a sensor's own room, for the web page: kept like a pin's room
+TEST_F(FsTest, DeviceRoom) {
+	char buf[64] = {};
+	int res;
+
+	ow.update_device(1, "28.0501FAFE6677A0");
+	ow.update_data();
+	OwDev* dev = ow.find(0x280501FAFE6677A0);
+	ASSERT_NE(dev, nullptr);
+
+	res = fs_ops.read("/28.0501FAFE6677A0/room", buf, sizeof(buf), 0, nullptr);
+	EXPECT_EQ(res, 1);
+	EXPECT_STREQ(buf, "\n");
+	res = fs_ops.write("/28.0501FAFE6677A0/room", "Kitchen\n", 8, 0, nullptr);
+	EXPECT_EQ(res, 8);
+	res = fs_ops.read("/28.0501FAFE6677A0/room", buf, sizeof(buf), 0, nullptr);
+	EXPECT_EQ(res, 8);
+	EXPECT_STREQ(buf, "kitchen\n");
+	// not a path element
+	res = fs_ops.write("/28.0501FAFE6677A0/room", "living room", 11, 0, nullptr);
+	EXPECT_EQ(res, -EINVAL);
+
+	// listed with the sensor, stored with the device config
+	bool found = false;
+	for (const auto& t : ow.temps()) {
+		if (t.rom != "28.0501FAFE6677A0")
+			continue;
+		found = true;
+		EXPECT_EQ(t.room, "kitchen");
+	}
+	EXPECT_TRUE(found);
+	json j = dev->to_json();
+	EXPECT_EQ(j["room"], "kitchen");
+	ds1820 restored;
+	restored.from_json(j);
+	EXPECT_EQ(restored.room, "kitchen");
+
+	// cleared again, and then not in the config at all
+	res = fs_ops.write("/28.0501FAFE6677A0/room", "\n", 1, 0, nullptr);
+	EXPECT_EQ(res, 1);
+	EXPECT_FALSE(dev->to_json().contains("room"));
 }

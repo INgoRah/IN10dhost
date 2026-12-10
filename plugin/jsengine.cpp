@@ -54,6 +54,14 @@
  *                            "status/my_stuff" (see IPluginFiles),
  *                            true when it could be added
  *   ow.file_remove(path)     and remove it again
+ *   ow.http_get(url, cb)     fetch an http(s) URL in the background,
+ *                            cb(status, body) is called with the HTTP
+ *                            status (0 and the error text when it
+ *                            failed) on one of the next events, within
+ *                            about a second of the answer. true when it
+ *                            was queued, false when too many are pending
+ *                            or built without libcurl. A reload of the
+ *                            script drops its pending callbacks.
  *
  * Reading one of these files calls onRead(path) in the script, what it
  * returns is the file's content (null or undefined: not readable).
@@ -68,12 +76,20 @@
  * every second, so an edit is live within about a second. A reload
  * starts the script from a clean global object, like loading it anew.
  *
+ * Scripts can be added and stopped at runtime:
+ *   echo /opt/lib/in10dfs/weather.js > settings/plugins/jsengine/add
+ *   rmdir settings/plugins/jsengine/weather
+ * A new one gets ACT_INITIALIZED and ACT_READY like a reloaded one.
+ *
  * rom is the dotted string form ("29.0200FDFF6677F8") that the event
  * payloads also carry - JS numbers cannot hold a 64 bit rom code
  * exactly, so the string is the only safe round trip.
  */
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -95,11 +111,21 @@
 #include "interface/ds2450.h"
 
 #include <quickjs.h>
+#ifdef JS_HTTP
+#include <curl/curl.h>
+#endif
 
 /* how long one script callback may run before it is interrupted */
 #define SCRIPT_TIMEOUT_MS 200
 /* the longest ow.sleep(), well within SCRIPT_TIMEOUT_MS */
 #define SCRIPT_SLEEP_MAX_MS 100
+/* ow.http_get(): the whole request, the largest answer kept, how many
+   may wait for an answer over all scripts */
+#define HTTP_TIMEOUT_S 15
+#define HTTP_MAX_BODY (512 * 1024)
+#define HTTP_MAX_PENDING 8
+/* the file below settings/plugins/jsengine/ that adds a script */
+#define ADD_FILE "add"
 
 class JsEngine : public Plugin {
 private:
@@ -123,6 +149,9 @@ private:
 		/* its settings, from the config; read with ow.config(), shown
 		   and edited below settings/plugins/jsengine/<name>/options */
 		json options = json::object();
+		/* the callbacks of its ow.http_get() calls by request id, freed
+		   with the context */
+		std::map<uint64_t, JSValue> http_cb;
 	};
 	/* in the order of the config, which is the order events reach them;
 	   by pointer, each context's opaque points at its Script */
@@ -137,6 +166,27 @@ private:
 	   otherwise re-enter through ds2408::pio_set() without end */
 	int depth;
 	std::chrono::steady_clock::time_point deadline;
+
+	/* ow.http_get(): the requests go to a thread of its own, the answers
+	   come back to the scripts in action(), under mtx like everything
+	   else that runs script code */
+	struct HttpReq {
+		uint64_t id;
+		std::string url;
+	};
+	struct HttpRes {
+		uint64_t id;
+		long status;
+		std::string body;
+	};
+	std::mutex http_mtx;
+	std::condition_variable http_cv;
+	std::deque<HttpReq> http_queue;
+	std::vector<HttpRes> http_done;
+	std::thread http_thread;
+	std::atomic<bool> http_stop{false};
+	uint64_t http_next = 1;
+	bool curl_ready = false;
 
 	static Script* script_of(JSContext* ctx)
 	{
@@ -606,6 +656,164 @@ private:
 		return JS_NewBool(ctx, ok);
 	}
 
+	static JSValue js_http_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+	{
+		JsEngine* self = engine_of(ctx);
+		Script* sc = script_of(ctx);
+
+		if (argc < 2 || !JS_IsFunction(ctx, argv[1]))
+			return JS_ThrowTypeError(ctx, "http_get(url, callback)");
+		const char* u = JS_ToCString(ctx, argv[0]);
+		if (u == nullptr)
+			return JS_EXCEPTION;
+		std::string url(u);
+		JS_FreeCString(ctx, u);
+		if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
+			return JS_ThrowTypeError(ctx, "http_get: not an http(s) URL");
+		if (self == nullptr || sc == nullptr || !self->curl_ready)
+			return JS_FALSE;
+		return JS_NewBool(ctx, self->http_queue_add(*sc, url, argv[1]));
+	}
+
+	bool http_queue_add(Script& sc, const std::string& url, JSValueConst cb)
+	{
+		size_t pending = 0;
+
+		for (const auto& s : scripts)
+			pending += s->http_cb.size();
+		if (pending >= HTTP_MAX_PENDING)
+			return false;
+		uint64_t id = http_next++;
+		sc.http_cb[id] = JS_DupValue(sc.ctx, cb);
+		{
+			std::lock_guard<std::mutex> lk(http_mtx);
+			http_queue.push_back({ id, url });
+		}
+		if (!http_thread.joinable()) {
+			http_stop = false;
+			http_thread = std::thread([this] { http_run(); });
+		}
+		http_cv.notify_one();
+		return true;
+	}
+
+#ifdef JS_HTTP
+	static size_t http_write(char* data, size_t size, size_t n, void* user)
+	{
+		std::string* body = (std::string*)user;
+
+		if (body->size() + size * n > HTTP_MAX_BODY)
+			return 0;   /* too large: fails the transfer */
+		body->append(data, size * n);
+		return size * n;
+	}
+
+	/* aborts a transfer when the plugin goes away */
+	static int http_progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+	{
+		return ((JsEngine*)user)->http_stop ? 1 : 0;
+	}
+
+	HttpRes http_fetch(const HttpReq& req)
+	{
+		HttpRes res{ req.id, 0, "" };
+		CURL* c = curl_easy_init();
+
+		if (c == nullptr) {
+			res.body = "no curl handle";
+			return res;
+		}
+		curl_easy_setopt(c, CURLOPT_URL, req.url.c_str());
+		curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
+		curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+		curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+		curl_easy_setopt(c, CURLOPT_MAXREDIRS, 3L);
+		curl_easy_setopt(c, CURLOPT_TIMEOUT, (long)HTTP_TIMEOUT_S);
+		curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
+		curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+		curl_easy_setopt(c, CURLOPT_USERAGENT, "in10dfs");
+		curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, http_write);
+		curl_easy_setopt(c, CURLOPT_WRITEDATA, &res.body);
+		curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, http_progress);
+		curl_easy_setopt(c, CURLOPT_XFERINFODATA, this);
+		curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+		CURLcode rc = curl_easy_perform(c);
+		if (rc == CURLE_OK) {
+			curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &res.status);
+		} else {
+			res.status = 0;
+			res.body = curl_easy_strerror(rc);
+		}
+		curl_easy_cleanup(c);
+		return res;
+	}
+#else
+	HttpRes http_fetch(const HttpReq& req)
+	{
+		return { req.id, 0, "built without libcurl" };
+	}
+#endif
+
+	void http_run()
+	{
+		for (;;) {
+			HttpReq req;
+			{
+				std::unique_lock<std::mutex> lk(http_mtx);
+				http_cv.wait(lk, [this] { return http_stop || !http_queue.empty(); });
+				if (http_stop)
+					return;
+				req = std::move(http_queue.front());
+				http_queue.pop_front();
+			}
+			HttpRes res = http_fetch(req);
+			std::lock_guard<std::mutex> lk(http_mtx);
+			http_done.push_back(std::move(res));
+		}
+	}
+
+	void http_shutdown()
+	{
+		{
+			std::lock_guard<std::mutex> lk(http_mtx);
+			http_stop = true;
+			http_queue.clear();
+		}
+		http_cv.notify_all();
+		if (http_thread.joinable())
+			http_thread.join();
+		http_done.clear();
+	}
+
+	/* hands the answers that came in to their scripts' callbacks; one of
+	   a script reloaded since has nobody to go to */
+	void http_deliver()
+	{
+		std::vector<HttpRes> done;
+		{
+			std::lock_guard<std::mutex> lk(http_mtx);
+			done.swap(http_done);
+		}
+		for (auto& res : done) {
+			for (auto& sc : scripts) {
+				auto it = sc->http_cb.find(res.id);
+				if (it == sc->http_cb.end())
+					continue;
+				JSContext* ctx = sc->ctx;
+				JSValue cb = it->second;
+				sc->http_cb.erase(it);
+				JSValue argv[2] = { JS_NewInt32(ctx, (int32_t)res.status),
+					JS_NewStringLen(ctx, res.body.data(), res.body.size()) };
+				JSValue r = call_guarded(ctx, cb, JS_UNDEFINED, 2, argv, "http_get callback");
+				JS_FreeValue(ctx, r);
+				JS_FreeValue(ctx, argv[0]);
+				JS_FreeValue(ctx, argv[1]);
+				JS_FreeValue(ctx, cb);
+				break;
+			}
+		}
+	}
+
 	/* Runs periodically while script code executes; a non zero return
 	   aborts it, which is what stops a runaway loop from hanging the
 	   whole daemon. */
@@ -708,6 +916,8 @@ private:
 			JS_NewCFunction(ctx, js_notify, "notify", 1));
 		JS_SetPropertyStr(ctx, owobj, "notify_photo",
 			JS_NewCFunction(ctx, js_notify_photo, "notify_photo", 2));
+		JS_SetPropertyStr(ctx, owobj, "http_get",
+			JS_NewCFunction(ctx, js_http_get, "http_get", 2));
 		JS_SetPropertyStr(ctx, global, "ow", owobj);
 		JS_FreeValue(ctx, global);
 	}
@@ -734,6 +944,9 @@ private:
 	{
 		drop_files(sc);
 		if (sc.ctx) {
+			for (auto& [id, cb] : sc.http_cb)
+				JS_FreeValue(sc.ctx, cb);
+			sc.http_cb.clear();
 			JS_FreeContext(sc.ctx);
 			sc.ctx = nullptr;
 		}
@@ -928,11 +1141,21 @@ public:
 			return;
 		}
 		JS_SetInterruptHandler(rt, js_interrupt, this);
+#ifdef JS_HTTP
+		curl_ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+#endif
 		logger->debug("jsengine: initialized");
 	}
 
 	void exit() override
 	{
+		/* no answer can come in any more once the contexts go */
+		http_shutdown();
+#ifdef JS_HTTP
+		if (curl_ready)
+			curl_global_cleanup();
+		curl_ready = false;
+#endif
 		std::lock_guard<std::recursive_mutex> lock(mtx);
 
 		/* freeing runs the garbage collector, also stack checked */
@@ -976,7 +1199,8 @@ public:
 	std::string script_name(size_t idx) const
 	{
 		std::string base = std::filesystem::path(scripts[idx]->path).stem().string();
-		int n = 1;
+		/* "add" is the file to add a script with, see option_set() */
+		int n = base == ADD_FILE ? 2 : 1;
 
 		for (size_t i = 0; i < idx; i++)
 			if (std::filesystem::path(scripts[i]->path).stem().string() == base)
@@ -992,6 +1216,7 @@ public:
 		for (size_t i = 0; i < scripts.size(); i++)
 			j[script_name(i)] = json{ { "path", scripts[i]->path },
 				{ "options", scripts[i]->options } };
+		j[ADD_FILE] = "";
 		return j;
 	}
 
@@ -1002,6 +1227,15 @@ public:
 		std::lock_guard<std::recursive_mutex> lock(mtx);
 		Script* sc = nullptr;
 
+		if (path.size() == 1 && path[0] == ADD_FILE) {
+			/* "touch add" or the open before the write: the path
+			   comes with the write */
+			if (create || (value.is_string() && value.get<std::string>().empty()))
+				return 0;
+			if (!value.is_string())
+				return -EINVAL;
+			return add_script(value.get<std::string>());
+		}
 		if (path.size() < 2)
 			return -EISDIR;
 		for (size_t i = 0; i < scripts.size(); i++)
@@ -1029,6 +1263,51 @@ public:
 		if (node->is_object())
 			return -EISDIR;
 		*node = value;
+		return 0;
+	}
+
+	/* rmdir settings/plugins/jsengine/<script>: stops it and takes it
+	   out of the config */
+	int option_remove(const std::vector<std::string>& path) override
+	{
+		std::lock_guard<std::recursive_mutex> lock(mtx);
+
+		if (path.size() != 1)
+			return -EPERM;
+		for (size_t i = 0; i < scripts.size(); i++) {
+			if (script_name(i) != path[0])
+				continue;
+			enter();
+			if (logger)
+				logger->info(std::format("jsengine: stopping {}", scripts[i]->path));
+			free_context(*scripts[i]);
+			scripts.erase(scripts.begin() + (long)i);
+			return 0;
+		}
+		return -ENOENT;
+	}
+
+	/* a script more, at the end of the list, started at once */
+	int add_script(const std::string& path)
+	{
+		std::error_code ec;
+
+		if (rt == nullptr)
+			return -EIO;
+		if (path.empty() || path[0] != '/' || !std::filesystem::is_regular_file(path, ec))
+			return -ENOENT;
+		for (const auto& sc : scripts)
+			if (sc->path == path)
+				return -EEXIST;
+		enter();
+		scripts.push_back(std::make_unique<Script>());
+		Script& sc = *scripts.back();
+		sc.engine = this;
+		sc.path = path;
+		if (logger)
+			logger->info(std::format("jsengine: adding {}", path));
+		start_script(sc);
+		replay(sc);
 		return 0;
 	}
 
@@ -1120,6 +1399,7 @@ public:
 			return 0;
 		}
 		enter();
+		http_deliver();
 		for (auto& sc : scripts)
 			ret += script_action(*sc, ev);
 		// after sending it, or a script reloaded during it got it twice

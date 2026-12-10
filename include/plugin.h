@@ -92,6 +92,13 @@ public:
 	   scripts' ow.notify() writes to telegram/send). Returns what the
 	   owner's fs_write() does, -ENOENT when no plugin has the path. */
 	virtual int file_write(const string& path, const char* buf, size_t size) = 0;
+	/* Reads a file of any plugin, as a read through the file system
+	   would: the bytes read or a negative errno, -ENOENT when no plugin
+	   has the path. Like file_write() only from the plugin's own calls
+	   (action(), fs_read(), ...): it takes the host's plugin lock, a
+	   thread of the plugin's own waiting for it can deadlock with
+	   exit(). */
+	virtual int file_read(const string& path, char* buf, size_t size) = 0;
 };
 
 class Plugin {
@@ -179,6 +186,16 @@ public:
 		*node = value;
 		config_set(cfg);
 		return 0;
+	}
+
+	/* An rmdir or rm of path (the keys from the top of options_get(),
+	   as for option_set()): 0, or a negative errno; -EPERM by default,
+	   nothing below a plugin can be removed. The scripting plugin
+	   stops a script this way. */
+	virtual int option_remove(const std::vector<string>& path)
+	{
+		(void)path;
+		return -EPERM;
 	}
 
 	/* A read or write of one of the files added through files, path as

@@ -74,6 +74,8 @@ class ds1820 : public OwDev, public IDS1820 {
 		static const size_t n_table;
 #ifdef TESTING
 		FRIEND_TEST(DevTest, Ds1820FastPolling);
+		FRIEND_TEST(DevTest, Ds1820Humidity);
+		FRIEND_TEST(PluginsTest, WebState);
 		FRIEND_TEST(DevTest, Ds1820PollConvertThenRead);
 		FRIEND_TEST(DevTest, Ds1820AlarmReadsOnly);
 		FRIEND_TEST(DevTest, Ds1820CrcRetry);
@@ -96,6 +98,13 @@ class ds1820 : public OwDev, public IDS1820 {
 		int fs_write(string& path, const char* buf, size_t size) override;
 		void from_json(const json& j) override;
 		json to_json() const override;
+
+		/* the last reading, without bus access: false while there is
+		   no good one */
+		bool temp_get(float& t) const { auto lk = lock(); t = temp; return temp_ok; }
+		/* the humidity of the last reading, false for a sensor that
+		   sends none: a real DS18B20 has 0xff in that byte */
+		bool hum_get(int& h) const { auto lk = lock(); h = hum; return temp_ok && hum <= 100; }
 
 		// IDS1820
 		float temp_read(const uint8_t flag);

@@ -891,3 +891,44 @@ TEST_F(DevTest, Ds1820TempEvent)
 	logger.set_level(lvl);
 	dev->name = "";
 }
+
+// the humidity an owSlave sends in the scratchpad; a real DS18B20 has
+// 0xff in that byte, which is no humidity
+TEST_F(DevTest, Ds1820Humidity)
+{
+	ds1820 d("28.0501FAFE6677A0");
+	int h = 0;
+
+	d.hum = 45;
+	EXPECT_FALSE(d.hum_get(h));     // no good reading yet
+	d.temp_ok = true;
+	EXPECT_TRUE(d.hum_get(h));
+	EXPECT_EQ(h, 45);
+	d.hum = 0xff;
+	EXPECT_FALSE(d.hum_get(h));
+}
+
+// the power of the meter: from the last two impulses, but no more than
+// one impulse (2 Wh) since the last one allows
+TEST_F(DevTest, ArduinoMeter)
+{
+	Ard_i2c a("AD.0900F8FF6677E2");
+	int w = -1, total = -1;
+
+	a.power_total = 1234;
+	EXPECT_FALSE(a.meter_get(w, total));   // no impulse yet
+	EXPECT_EQ(total, 1234);
+	a.power = 500;
+	a.last_imp = HrClock::now() - std::chrono::seconds(1);
+	EXPECT_TRUE(a.meter_get(w, total));
+	EXPECT_EQ(w, 500);
+	// 5 kW until 10 s ago, nothing since: at most 720 W now
+	a.power = 5000;
+	a.last_imp = HrClock::now() - std::chrono::seconds(10);
+	EXPECT_TRUE(a.meter_get(w, total));
+	EXPECT_EQ(w, 720);
+	// an hour without an impulse: 2 W at most
+	a.last_imp = HrClock::now() - std::chrono::hours(1);
+	EXPECT_TRUE(a.meter_get(w, total));
+	EXPECT_EQ(w, 2);
+}

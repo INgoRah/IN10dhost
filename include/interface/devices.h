@@ -20,9 +20,43 @@ struct PinInfo : Pin {
 	int pin = 0;
 	/* configured as an output; only outputs are switched by role */
 	bool output = false;
+	/* a PWM output (func PWM): dimmed by level (Pin::level, percent)
+	   rather than switched */
+	bool pwm = false;
 	/* an output: whether it is on as far as known; an input: its sensed
 	   level, as sensed.<n> reports it */
 	bool on = false;
+};
+
+/* A temperature sensor, see IDevices::temps(). A copy of what the last
+   poll read, no bus access. */
+struct TempInfo {
+	std::string rom;
+	/* what it is shown as, the rom while it has no name */
+	std::string name;
+	/* the device's own room, empty for none */
+	std::string room;
+	float temp = 0;
+	/* the last reading was good; temp means nothing while false */
+	bool ok = false;
+	/* relative humidity in %, -1 for a sensor without one (an owSlave
+	   sends it in the scratchpad, a real DS18B20 does not) */
+	int hum = -1;
+	/* not polled, see status/stale */
+	bool stale = false;
+};
+
+/* A power meter (impulses of an electricity meter), see
+   IDevices::meters() */
+struct MeterInfo {
+	std::string rom;
+	std::string name;
+	/* the power now in W, estimated from the time between impulses */
+	int power = 0;
+	/* the energy counted, Wh */
+	int total = 0;
+	/* an impulse came since the start; power means nothing before */
+	bool seen = false;
 };
 
 class IDevices {
@@ -43,4 +77,8 @@ public:
 	virtual void dark_clear(const std::string& room) = 0;
 	/* the flag in effect, for a room its own or else the astro flag */
 	virtual bool is_dark(const std::string& room) = 0;
+	/* every temperature sensor with its last reading */
+	virtual std::vector<TempInfo> temps() = 0;
+	/* every power meter */
+	virtual std::vector<MeterInfo> meters() = 0;
 };

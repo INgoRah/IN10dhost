@@ -34,6 +34,13 @@ class Ard_i2c : public OwDev{
 		int r_mode(char* buf, size_t size, bool uncached, int idx);
 		int w_mode(const char* buf, size_t size, int idx);
 		int r_power(char* buf, size_t size, bool uncached, int idx);
+	public:
+		/* The meter: power now in W, total in Wh; false before the first
+		   impulse. power is from the time between the last two impulses,
+		   capped by the time since the last one: without a new impulse
+		   (2 Wh) the power cannot have been higher than that. */
+		bool meter_get(int& w, int& total) const;
+	private:
 		int r_pow_total(char* buf, size_t size, bool uncached, int idx);
 		int w_pow_total(const char* buf, size_t size, int idx);
 		int w_test(const char* buf, size_t size, int idx);
@@ -45,6 +52,7 @@ class Ard_i2c : public OwDev{
 #ifdef TESTING
 		// GTest testing support
 		FRIEND_TEST(FsTest, ArduinoPower);
+		FRIEND_TEST(DevTest, ArduinoMeter);
 #endif
 	public:
 		using OwDev::OwDev;

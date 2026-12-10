@@ -5,15 +5,25 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <cstdlib> // Required for std::system
+#include <ctime>
 #include <fstream>
+#include <sstream>
 #include <thread>
 #include <future>
 #include <atomic>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#ifdef WEB_TLS
+#include <openssl/ssl.h>
+#endif
 
 #include "main.h"
 #include "ow_devices.h"
 #include "plugins.h"
 #include "ds2408.h"
+#include "ds1820.h"
 #include "switch_handler.h"
 
 extern OwDevices ow;
@@ -1135,4 +1145,502 @@ TEST_F(PluginsTest, ReloadPicksUpEditedScript)
 	)JS";
 	EXPECT_EQ(plugins.reload(), 0);
 	EXPECT_EQ(plugins.action(ACT_READY), before - 7 + 9);
+}
+
+/* --- the web plugin --- */
+
+static constexpr int WEB_PORT = 18089;
+
+// one request to the web plugin on localhost: the status and the body
+static std::pair<int, std::string> http(const std::string& method, const std::string& path,
+	const std::string& body = "", const std::string& headers = "")
+{
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in a{};
+	std::string resp;
+	char buf[4096];
+	ssize_t n;
+
+	a.sin_family = AF_INET;
+	a.sin_port = htons(WEB_PORT);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (connect(fd, (sockaddr*)&a, sizeof(a)) != 0) {
+		close(fd);
+		return { -1, "" };
+	}
+	std::string req = std::format("{} {} HTTP/1.1\r\nHost: localhost\r\n{}Content-Length: {}\r\n\r\n{}",
+		method, path, headers, body.size(), body);
+	send(fd, req.data(), req.size(), MSG_NOSIGNAL);
+	while ((n = recv(fd, buf, sizeof(buf), 0)) > 0)
+		resp.append(buf, (size_t)n);
+	close(fd);
+
+	int status = -1;
+	std::sscanf(resp.c_str(), "HTTP/1.1 %d", &status);
+	size_t sep = resp.find("\r\n\r\n");
+	return { status, sep == std::string::npos ? "" : resp.substr(sep + 4) };
+}
+
+static bool web_available()
+{
+	return std::filesystem::exists(exec_path() / "libweb.so");
+}
+
+TEST_F(PluginsTest, WebState)
+{
+	if (!web_available())
+		GTEST_SKIP() << "no web plugin";
+
+	ow.update_device(1, "29.0701F8FE6677F4");
+	ow.update_device(1, "28.0501FAFE6677A0");
+	ow.update_data();
+	auto* dev = (ds2408*)ow.find(0x290701F8FE6677F4);
+	OwDev* sensor = ow.find(0x280501FAFE6677A0);
+	ASSERT_NE(dev, nullptr);
+	ASSERT_NE(sensor, nullptr);
+	std::string role = "pin.2/role", room = "pin.2/room";
+	ASSERT_EQ(dev->fs_write(role, "light", 5), 5);
+	ASSERT_EQ(dev->fs_write(room, "hall", 4), 4);
+	sensor->room = "hall";
+	// a reading with humidity, as an owSlave sends it; set here, the
+	// bus is not set up for every order the tests run in
+	auto* ds = dynamic_cast<ds1820*>(sensor);
+	ASSERT_NE(ds, nullptr);
+	ds->temp_ok = true;
+	ds->hum = 60;
+
+	// a page of its own to serve
+	auto root = std::filesystem::temp_directory_path() / "in10d-web-test";
+	std::filesystem::create_directories(root);
+	std::ofstream(root / "index.html") << "<p>house</p>";
+
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
+		{ "root", root.string() } } } });
+
+	auto [st, body] = http("GET", "/api/state");
+	ASSERT_EQ(st, 200) << body;
+	json j = json::parse(body);
+	json hall;
+	for (const auto& r : j["rooms"])
+		if (r["name"] == "hall")
+			hall = r;
+	ASSERT_FALSE(hall.is_null()) << body;
+	bool light = false;
+	for (const char* k : { "outputs", "inputs" })
+		for (const auto& p : hall[k])
+			if (p["rom"] == "29.0701F8FE6677F4" && p["pin"] == 2 && p["role"] == "light")
+				light = true;
+	EXPECT_TRUE(light) << body;
+	ASSERT_EQ(hall["temps"].size(), 1u);
+	EXPECT_EQ(hall["temps"][0]["rom"], "28.0501FAFE6677A0");
+	EXPECT_EQ(hall["temps"][0]["hum"], 60);
+	EXPECT_TRUE(j["meters"].is_array()) << body;
+
+	// a PWM output: a level instead of on/off
+	std::string role3 = "pin.3/role", room3 = "pin.3/room";
+	uint8_t cfg3 = dev->cfg[CFG_PIN_ID + 3];
+	dev->cfg[CFG_PIN_ID + 3] = CFG_OUT_PWM;
+	ASSERT_EQ(dev->fs_write(role3, "light", 5), 5);
+	ASSERT_EQ(dev->fs_write(room3, "hall", 4), 4);
+	EXPECT_EQ(http("POST", "/api/pin", R"({"rom":"29.0701F8FE6677F4","pin":3,"level":40})").first, 200);
+	std::tie(st, body) = http("GET", "/api/state");
+	json dim, st3 = json::parse(body);
+	for (const auto& r : st3["rooms"])
+		for (const auto& p : r["outputs"])
+			if (p["pin"] == 3 && p["rom"] == "29.0701F8FE6677F4")
+				dim = p;
+	EXPECT_EQ(dim["pwm"], true) << body;
+	EXPECT_EQ(dim["level"], 40);
+	EXPECT_EQ(dim["on"], true);
+	// out of range, or an output that is not PWM
+	EXPECT_EQ(http("POST", "/api/pin", R"({"rom":"29.0701F8FE6677F4","pin":3,"level":101})").first, 400);
+	uint8_t cfg2 = dev->cfg[CFG_PIN_ID + 2];
+	dev->cfg[CFG_PIN_ID + 2] = CFG_OUT_LOW;
+	EXPECT_EQ(http("POST", "/api/pin", R"({"rom":"29.0701F8FE6677F4","pin":2,"level":40})").first, 400);
+	dev->cfg[CFG_PIN_ID + 2] = cfg2;
+	EXPECT_EQ(http("POST", "/api/pin", R"({"rom":"29.0701F8FE6677F4","pin":3,"level":0})").first, 200);
+	EXPECT_EQ(dev->pins[3].level, 0);
+	dev->fs_write(role3, "", 0);
+	dev->fs_write(room3, "", 0);
+	dev->cfg[CFG_PIN_ID + 3] = cfg3;
+
+	// the page, and nothing outside its root
+	std::tie(st, body) = http("GET", "/");
+	EXPECT_EQ(st, 200);
+	EXPECT_EQ(body, "<p>house</p>");
+	EXPECT_EQ(http("GET", "/../etc/passwd").first, 403);
+	EXPECT_EQ(http("GET", "/none.html").first, 404);
+
+	// bad requests
+	EXPECT_EQ(http("POST", "/api/pin", "not json").first, 400);
+	EXPECT_EQ(http("POST", "/api/pin", R"({"rom":"29.0701F8FE6677F4","pin":5,"on":true})").first, 404);
+	EXPECT_EQ(http("POST", "/api/role", R"({"role":"motion","on":true})").first, 400);
+	EXPECT_EQ(http("POST", "/api/role", R"({"role":"light","on":false})").first, 200);
+
+	// the event stream starts with the state
+	{
+		int fd = socket(AF_INET, SOCK_STREAM, 0);
+		sockaddr_in a{};
+		a.sin_family = AF_INET;
+		a.sin_port = htons(WEB_PORT);
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		ASSERT_EQ(connect(fd, (sockaddr*)&a, sizeof(a)), 0);
+		timeval tv{ 3, 0 };
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		std::string req = "GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+		send(fd, req.data(), req.size(), MSG_NOSIGNAL);
+		std::string got;
+		char buf[4096];
+		ssize_t n;
+		while (got.find("data: ") == std::string::npos || got.find("\n\n", got.find("data: ")) == std::string::npos) {
+			if ((n = recv(fd, buf, sizeof(buf), 0)) <= 0)
+				break;
+			got.append(buf, (size_t)n);
+		}
+		close(fd);
+		EXPECT_NE(got.find("text/event-stream"), std::string::npos) << got;
+		size_t d = got.find("data: ");
+		ASSERT_NE(d, std::string::npos) << got;
+		json ev = json::parse(got.substr(d + 6, got.find("\n\n", d) - d - 6), nullptr, false);
+		EXPECT_TRUE(ev.contains("rooms")) << got;
+	}
+
+	// with auth only with the password
+	plugins.cleanup();
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
+		{ "root", root.string() }, { "auth", "me:secret" } } } });
+	EXPECT_EQ(http("GET", "/api/state").first, 401);
+	// the manifest and icons go without, for installing the app: not
+	// there in this root, but not refused either
+	EXPECT_EQ(http("GET", "/manifest.webmanifest").first, 404);
+	EXPECT_EQ(http("GET", "/").first, 401);
+	// "me:secret" in base64
+	EXPECT_EQ(http("GET", "/api/state", "", "Authorization: Basic bWU6c2VjcmV0\r\n").first, 200);
+
+	plugins.cleanup();
+	std::filesystem::remove_all(root);
+	dev->fs_write(role, "", 0);
+	dev->fs_write(room, "", 0);
+	sensor->room = "";
+}
+
+#ifdef WEB_TLS
+// one request over TLS, the certificate is not checked
+static std::pair<int, std::string> https(const std::string& path)
+{
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in a{};
+	std::string resp;
+	char buf[4096];
+	int n;
+
+	a.sin_family = AF_INET;
+	a.sin_port = htons(WEB_PORT);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (connect(fd, (sockaddr*)&a, sizeof(a)) != 0) {
+		close(fd);
+		return { -1, "" };
+	}
+	SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+	SSL* ssl = SSL_new(ctx);
+	SSL_set_fd(ssl, fd);
+	if (SSL_connect(ssl) == 1) {
+		std::string req = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+		SSL_write(ssl, req.data(), (int)req.size());
+		while ((n = SSL_read(ssl, buf, sizeof(buf))) > 0)
+			resp.append(buf, (size_t)n);
+	}
+	SSL_free(ssl);
+	SSL_CTX_free(ctx);
+	close(fd);
+
+	int status = -1;
+	std::sscanf(resp.c_str(), "HTTP/1.1 %d", &status);
+	size_t sep = resp.find("\r\n\r\n");
+	return { status, sep == std::string::npos ? "" : resp.substr(sep + 4) };
+}
+
+TEST_F(PluginsTest, WebHttps)
+{
+	if (!web_available())
+		GTEST_SKIP() << "no web plugin";
+	auto dir = std::filesystem::temp_directory_path() / "in10d-web-tls";
+	std::filesystem::create_directories(dir);
+	std::string cert = (dir / "web.crt").string(), key = (dir / "web.key").string();
+	std::string cmd = std::format("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 "
+		"-nodes -days 1 -subj /CN=localhost -keyout {} -out {} >/dev/null 2>&1", key, cert);
+	if (std::system(cmd.c_str()) != 0)
+		GTEST_SKIP() << "no openssl command";
+	std::ofstream(dir / "index.html") << "<p>secure</p>";
+
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
+		{ "root", dir.string() }, { "cert", cert }, { "key", key } } } });
+	auto [st, body] = https("/");
+	EXPECT_EQ(st, 200);
+	EXPECT_EQ(body, "<p>secure</p>");
+	EXPECT_EQ(https("/api/state").first, 200);
+	// HTTPS only: plain HTTP gets no answer
+	EXPECT_EQ(http("GET", "/").first, -1);
+	plugins.cleanup();
+
+	// the plain port: the CA, the page to install it, else on to HTTPS
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
+		{ "root", dir.string() }, { "cert", cert }, { "key", key },
+		{ "http_port", WEB_PORT + 1 }, { "ca", cert } } } });
+	{
+		auto plain = [](const std::string& path, const std::string& host = "Host: in10d:18090\r\n") {
+			int fd = socket(AF_INET, SOCK_STREAM, 0);
+			sockaddr_in a{};
+			a.sin_family = AF_INET;
+			a.sin_port = htons(WEB_PORT + 1);
+			a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			std::string resp;
+			if (connect(fd, (sockaddr*)&a, sizeof(a)) == 0) {
+				std::string req = "GET " + path + " HTTP/1.1\r\n" + host + "\r\n";
+				send(fd, req.data(), req.size(), MSG_NOSIGNAL);
+				char buf[4096];
+				ssize_t n;
+				while ((n = recv(fd, buf, sizeof(buf), 0)) > 0)
+					resp.append(buf, (size_t)n);
+			}
+			close(fd);
+			return resp;
+		};
+		std::string pem;
+		{
+			std::ifstream f(cert);
+			std::ostringstream ss;
+			ss << f.rdbuf();
+			pem = ss.str();
+		}
+		std::string r = plain("/ca.crt");
+		EXPECT_EQ(r.rfind("HTTP/1.1 200", 0), 0u) << r;
+		EXPECT_NE(r.find("application/x-x509-ca-cert"), std::string::npos);
+		EXPECT_EQ(r.substr(r.find("\r\n\r\n") + 4), pem);
+		r = plain("/");
+		EXPECT_NE(r.find("href=\"/ca.crt\""), std::string::npos) << r;
+		EXPECT_NE(r.find("https://in10d:18089/"), std::string::npos) << r;
+		// the fingerprint, as openssl prints it ("sha256 Fingerprint=AB:..")
+		std::string fp;
+		{
+			std::string cmd = "openssl x509 -noout -fingerprint -sha256 -in " + cert;
+			FILE* p = popen(cmd.c_str(), "r");
+			char line[256] = "";
+			if (p) {
+				if (fgets(line, sizeof(line), p) == nullptr)
+					line[0] = 0;
+				pclose(p);
+			}
+			fp = line;
+			fp = fp.substr(fp.find('=') + 1);
+			fp.erase(fp.find_last_not_of("\r\n") + 1);
+		}
+		ASSERT_EQ(fp.size(), 95u) << fp;
+		EXPECT_NE(r.find(fp), std::string::npos) << fp;
+		r = plain("/api/state");
+		EXPECT_EQ(r.rfind("HTTP/1.1 301", 0), 0u) << r;
+		EXPECT_NE(r.find("Location: https://in10d:18089/api/state\r\n"), std::string::npos) << r;
+		// nothing of the page or the API over it
+		EXPECT_EQ(r.find("rooms"), std::string::npos);
+		// the host goes into a link and a Location header
+		EXPECT_EQ(plain("/", "Host: a\"b\r\n").rfind("HTTP/1.1 400", 0), 0u);
+	}
+	EXPECT_EQ(https("/").first, 200);
+	plugins.cleanup();
+
+	// a broken key: not started at all, rather than plain HTTP
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
+		{ "root", dir.string() }, { "cert", cert }, { "key", cert } } } });
+	EXPECT_EQ(http("GET", "/").first, -1);
+	plugins.cleanup();
+	std::filesystem::remove_all(dir);
+}
+#endif
+
+/* --- ow.http_get() and weather.js, with the web plugin as the server --- */
+
+// sends ACT_PERIODIC_SECOND until file reads something, at most 5 s
+static std::string wait_file(const std::string& file)
+{
+	char buf[256];
+
+	for (int i = 0; i < 100; i++) {
+		plugins.action(ACT_PERIODIC_SECOND);
+		int n = plugins.file_read(file, buf, sizeof(buf) - 1);
+		if (n > 0)
+			return std::string(buf, (size_t)n);
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	return "";
+}
+
+TEST_F(PluginsTest, JsEngineHttpGet)
+{
+	if (!jsengine_available() || !web_available())
+		GTEST_SKIP() << "no jsengine or web plugin";
+	auto root = std::filesystem::temp_directory_path() / "in10d-http-test";
+	std::filesystem::create_directories(root);
+	std::ofstream(root / "hello.txt") << "hello";
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
+		{ "root", root.string() } } } });
+
+	write_js(R"JS(
+		var got = "";
+		ow.file_add("js/got", 64);
+		function onRead(path) { return got; }
+		function onAction(code) {
+			if (code != 3)
+				return 0;
+			var ok = ow.http_get("http://127.0.0.1:18089/hello.txt?x=1", function(s, b) {
+				got += s + ":" + b + ";";
+				/* nothing listens on port 1 */
+				ow.http_get("http://127.0.0.1:1/", function(s, b) { got += s + ";"; });
+			});
+			try { ow.http_get("file:///etc/passwd", function() {}); }
+			catch (e) { got += "refused;"; }
+			return ok ? 1 : 0;
+		}
+	)JS");
+	plugins.load(json{ { "jsengine", { { "script", js_path() } } } });
+	if (plugins.action(ACT_READY) == 0) {
+		plugins.cleanup();
+		std::filesystem::remove_all(root);
+		GTEST_SKIP() << "jsengine built without libcurl";
+	}
+	std::string got;
+	for (int i = 0; i < 100 && std::count(got.begin(), got.end(), ';') < 3; i++) {
+		got = wait_file("js/got");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(got, "refused;200:hello;0;");
+	plugins.cleanup();
+	std::filesystem::remove_all(root);
+}
+
+TEST_F(PluginsTest, WeatherScript)
+{
+	if (!jsengine_available() || !web_available())
+		GTEST_SKIP() << "no jsengine or web plugin";
+	// the busses, the page lists the devices on them
+	ow.update_data();
+	auto root = std::filesystem::temp_directory_path() / "in10d-weather-test";
+	std::filesystem::create_directories(root);
+	// an Open-Meteo answer, by day now
+	long now = (long)std::time(nullptr);
+	std::ofstream(root / "forecast") << std::format(R"({{"current":{{"temperature_2m":5.9,"cloud_cover":100}},
+		"daily":{{"temperature_2m_min":[-1.8],"temperature_2m_max":[7.0],"precipitation_sum":[0.1],
+		"precipitation_probability_max":[8],"sunshine_duration":[7200],"daylight_duration":[28800],
+		"sunrise":[{}],"sunset":[{}]}}}})", now - 3600, now + 3600);
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
+		{ "root", root.string() } } } });
+
+	std::string script = (std::filesystem::current_path() / "plugin/weather.js").string();
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ {
+		{ "path", script },
+		{ "options", { { "url", "http://127.0.0.1:18089/forecast" } } } } }) } } } });
+	plugins.action(ACT_INITIALIZED);
+
+	std::string tmin = wait_file("weather/tmin");
+	if (tmin.empty()) {
+		char buf[256] = "";
+		plugins.file_read("status/weather", buf, sizeof(buf) - 1);
+		plugins.cleanup();
+		std::filesystem::remove_all(root);
+		if (std::string(buf).find("not available") != std::string::npos)
+			GTEST_SKIP() << "jsengine built without libcurl";
+		FAIL() << buf;
+	}
+	EXPECT_EQ(tmin, "-1.8\n");
+	auto file = [](const char* f) {
+		char buf[256];
+		int n = plugins.file_read(f, buf, sizeof(buf));
+		return n > 0 ? std::string(buf, (size_t)n) : std::string();
+	};
+	EXPECT_EQ(file("weather/tmax"), "7\n");
+	EXPECT_EQ(file("weather/temp"), "5.9\n");
+	EXPECT_EQ(file("weather/rain"), "0.1\n");
+	EXPECT_EQ(file("weather/rain_prob"), "8\n");
+	EXPECT_EQ(file("weather/sun"), "25\n");
+	EXPECT_EQ(file("weather/clouds"), "100\n");
+	EXPECT_NE(file("status/weather").find("tmin -1.8\n"), std::string::npos);
+	// and on the page, the web plugin reads it with the next events
+	plugins.action(ACT_READY);
+	auto [st, body] = http("GET", "/api/state");
+	ASSERT_EQ(st, 200);
+	EXPECT_EQ(json::parse(body)["weather"]["tmin"], -1.8) << body;
+	plugins.cleanup();
+	std::filesystem::remove_all(root);
+}
+
+// the fetch times of weather.js, for a fixed day: the script with a few
+// lines more that call its slot() and next_time()
+TEST_F(PluginsTest, WeatherTimes)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "built without quickjs";
+	std::ifstream f(std::filesystem::current_path() / "plugin/weather.js");
+	std::ostringstream src;
+	src << f.rdbuf() << R"JS(
+		ow.file_add("js/slot", 256);
+		function onRead(path) {
+			const base = new Date(2026, 11, 3, 0, 0).getTime();
+			const at = (h, m) => slot(base + (h * 60 + m) * 60000);
+			return [ at(4, 29), at(4, 30), at(11, 59), at(12, 0), at(23, 59) ].join(",")
+				+ "|" + next_time(base + (4 * 60 + 31) * 60000)
+				+ "|" + next_time(base + (23 * 60) * 60000);
+		}
+		function onAction() { return 0; }
+	)JS";
+	write_js(src.str());
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ {
+		{ "path", js_path() },
+		{ "options", { { "times", { "12:00", "bad" } } } } } }) } } } });
+
+	char buf[256];
+	int n = plugins.file_read("js/slot", buf, sizeof(buf));
+	ASSERT_GT(n, 0);
+	// 04:30 always, 12:00 from the options; before 04:30 yesterday's last
+	EXPECT_EQ(std::string(buf, (size_t)n),
+		"20261202 720,20261203 270,20261203 270,20261203 720,20261203 720|12:00|04:30");
+}
+
+// the weather of weather.js on the page: a script that stands in for it
+TEST_F(PluginsTest, WebWeather)
+{
+	if (!jsengine_available() || !web_available())
+		GTEST_SKIP() << "no jsengine or web plugin";
+	write_js(R"JS(
+		var text = "waiting\n";
+		ow.file_add("status/weather", 256);
+		ow.file_add("js/text", 256);
+		function onRead(path) { return text; }
+		function onWrite(path, data) { text = data; }
+		function onAction() { return 0; }
+	)JS");
+	plugins.load(json{ { "jsengine", { { "script", js_path() } } } });
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" } } } });
+	plugins.action(ACT_READY);
+
+	// nothing yet
+	auto [st, body] = http("GET", "/api/state");
+	ASSERT_EQ(st, 200);
+	// weather.js runs, but has nothing yet: its status for the page
+	EXPECT_EQ(json::parse(body)["weather"], (json{ { "status", "waiting" } })) << body;
+
+	std::string w = "tmin -1.8\ntmax 7\ntemp 5.9\nrain 0.1\nrain_prob 8\nsun 25\nclouds -\n"
+		"fetched 10:00, next 13:00\n";
+	ASSERT_EQ(plugins.file_write("js/text", w.c_str(), w.size()), (int)w.size());
+	// read every 10 s: the first second after a start reads at once
+	plugins.action(ACT_READY);
+	std::tie(st, body) = http("GET", "/api/state");
+	json j = json::parse(body)["weather"];
+	EXPECT_EQ(j["tmin"], -1.8) << body;
+	EXPECT_EQ(j["tmax"], 7.0);
+	EXPECT_EQ(j["temp"], 5.9);
+	EXPECT_EQ(j["rain"], 0.1);
+	EXPECT_EQ(j["rain_prob"], 8.0);
+	EXPECT_EQ(j["sun"], 25.0);
+	EXPECT_TRUE(j["clouds"].is_null());
+	EXPECT_EQ(j["fetched"], "10:00");
+	plugins.cleanup();
 }

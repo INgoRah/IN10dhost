@@ -1,0 +1,1105 @@
+/*
+ * A small web page for the house: every room with its lights, heating
+ * and other outputs to switch, its inputs and its temperatures. Built
+ * from the roles and rooms of the pins and the rooms of the sensors as
+ * they are now, nothing is generated: a room or role set later shows up
+ * on the next update.
+ *
+ * No library: a plain HTTP/1.1 server on one thread of its own, one
+ * request per connection, enough for a handful of browsers at home.
+ *
+ *   GET  /                 the page, files from "root"
+ *   GET  /api/state        rooms, outputs, inputs, temperatures and humidity,
+ *                          the power meters, and the weather when weather.js
+ *                          runs (status/weather)
+ *   GET  /api/events       the same as server-sent events, on every change
+ *   POST /api/pin          {"rom": "29.0701F8FE6677F4", "pin": 2, "on": true},
+ *                          a PWM output also {"rom", "pin", "level": 0..100}
+ *   POST /api/role         {"role": "light", "on": false}
+ *
+ * Config (plugins/web in in10d.json), all optional:
+ *   port  8080
+ *   bind  "" for every address, or one, e.g. "127.0.0.1"
+ *   root  "/usr/share/in10dfs/web"
+ *   auth  "user:password" for HTTP basic auth, "" for none
+ *   cert  a PEM certificate (chain) file: HTTPS instead of HTTP
+ *   key   its PEM private key file
+ *   http_port  with HTTPS: a plain HTTP port as well, 0 for none. It
+ *         serves only the CA certificate (ca) and a page to install it,
+ *         everything else is sent on to HTTPS.
+ *   ca    the CA certificate a phone needs to trust cert, see
+ *         web-cert.sh
+ *
+ * Anyone who reaches the port can switch: keep it in the LAN, set auth.
+ * With cert and key the port speaks HTTPS only (OpenSSL, when built
+ * with it); a renewed certificate is taken on the next config apply,
+ * e.g. a touch of settings/plugins/web.
+ *
+ * Nothing here may throw: the daemon links its own copy of the C++
+ * runtime (-static-libgcc/-static-libstdc++), an exception raised in a
+ * plugin cannot be unwound and aborts. json is parsed without
+ * exceptions, its values are checked before they are read.
+ */
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <vector>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <csignal>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#ifdef WEB_TLS
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#else
+typedef struct ssl_st SSL;
+typedef struct ssl_ctx_st SSL_CTX;
+#endif
+#include "plugin.h"
+#include "interface/ds2408.h"
+
+namespace {
+
+// a request larger than this is refused, the page only sends small ones
+constexpr size_t MAX_REQUEST = 16 * 1024;
+// how long a client may take to send its request
+constexpr int RECV_TIMEOUT_S = 2;
+// the state is built again at least this often for the event clients:
+// temperatures come without a change event
+constexpr int REFRESH_S = 10;
+// a comment line to the event clients, so proxies keep them open
+constexpr int PING_S = 25;
+constexpr size_t MAX_EVENT_CLIENTS = 16;
+
+std::string base64(const std::string& in)
+{
+	static const char tbl[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string out;
+	size_t i = 0;
+
+	for (; i + 2 < in.size(); i += 3) {
+		uint32_t v = (uint8_t)in[i] << 16 | (uint8_t)in[i + 1] << 8 | (uint8_t)in[i + 2];
+		out += tbl[v >> 18 & 63];
+		out += tbl[v >> 12 & 63];
+		out += tbl[v >> 6 & 63];
+		out += tbl[v & 63];
+	}
+	if (i + 1 == in.size()) {
+		uint32_t v = (uint8_t)in[i] << 16;
+		out += tbl[v >> 18 & 63];
+		out += tbl[v >> 12 & 63];
+		out += "==";
+	} else if (i + 2 == in.size()) {
+		uint32_t v = (uint8_t)in[i] << 16 | (uint8_t)in[i + 1] << 8;
+		out += tbl[v >> 18 & 63];
+		out += tbl[v >> 12 & 63];
+		out += tbl[v >> 6 & 63];
+		out += '=';
+	}
+	return out;
+}
+
+uint64_t rom_to_code(std::string s)
+{
+	size_t dot = s.find('.');
+
+	if (dot != std::string::npos)
+		s.erase(dot, 1);
+	return std::strtoull(s.c_str(), nullptr, 16);
+}
+
+const char* content_type(const std::filesystem::path& p)
+{
+	static const std::map<std::string, const char*> types = {
+		{ ".html", "text/html; charset=utf-8" },
+		{ ".css", "text/css; charset=utf-8" },
+		{ ".js", "text/javascript; charset=utf-8" },
+		{ ".json", "application/json" },
+		{ ".webmanifest", "application/manifest+json" },
+		{ ".svg", "image/svg+xml" },
+		{ ".png", "image/png" },
+		{ ".ico", "image/x-icon" },
+	};
+	auto it = types.find(p.extension().string());
+
+	return it == types.end() ? "application/octet-stream" : it->second;
+}
+
+bool is_output_role(PinRole r)
+{
+	return r == PinRole::light || r == PinRole::socket || r == PinRole::fan ||
+		r == PinRole::heating || r == PinRole::blind;
+}
+
+// a client connection, over TLS when ssl is set
+struct Conn {
+	int fd = -1;
+	SSL* ssl = nullptr;
+};
+
+// at most n bytes, 0 when the client closed, < 0 on an error or timeout
+ssize_t conn_recv(Conn& c, char* buf, size_t n)
+{
+#ifdef WEB_TLS
+	if (c.ssl) {
+		int r = SSL_read(c.ssl, buf, (int)n);
+		return r > 0 ? r : (SSL_get_error(c.ssl, r) == SSL_ERROR_ZERO_RETURN ? 0 : -1);
+	}
+#endif
+	for (;;) {
+		ssize_t r = ::recv(c.fd, buf, n, 0);
+		if (r < 0 && errno == EINTR)
+			continue;
+		return r;
+	}
+}
+
+// sends all of it, false when the client is gone
+bool send_all(Conn& c, const std::string& s)
+{
+	size_t done = 0;
+
+	while (done < s.size()) {
+		ssize_t n;
+#ifdef WEB_TLS
+		if (c.ssl) {
+			// without SSL_MODE_ENABLE_PARTIAL_WRITE all of it or nothing
+			int r = SSL_write(c.ssl, s.data() + done, (int)(s.size() - done));
+			n = r > 0 ? r : -1;
+		} else
+#endif
+			n = ::send(c.fd, s.data() + done, s.size() - done, MSG_NOSIGNAL);
+		if (n < 0 && errno == EINTR && !c.ssl)
+			continue;
+		if (n <= 0)
+			return false;
+		done += (size_t)n;
+	}
+	return true;
+}
+
+void conn_close(Conn& c)
+{
+#ifdef WEB_TLS
+	if (c.ssl) {
+		SSL_shutdown(c.ssl);
+		SSL_free(c.ssl);
+		c.ssl = nullptr;
+	}
+#endif
+	if (c.fd >= 0) {
+		::shutdown(c.fd, SHUT_WR);
+		::close(c.fd);
+		c.fd = -1;
+	}
+}
+
+struct Request {
+	std::string method;
+	std::string path;
+	std::map<std::string, std::string> headers; // names in lower case
+	std::string body;
+};
+
+struct Config {
+	int port = 8080;
+	std::string bind;
+	std::string root = "/usr/share/in10dfs/web";
+	std::string auth;
+	std::string cert;
+	std::string key;
+	int http_port = 0;
+	std::string ca;
+
+	bool operator==(const Config&) const = default;
+};
+
+} // namespace
+
+class Web : public Plugin {
+private:
+	ILogger* logger = nullptr;
+	IDevices* devices = nullptr;
+
+	mutable std::mutex mtx; // cfg
+	Config cfg;
+
+	std::thread worker;
+	std::atomic<bool> stop{false};
+	// something changed, the event clients get the state soon
+	std::atomic<bool> dirty{true};
+	int listen_fd = -1;
+	// the plain HTTP port next to HTTPS, see Config::http_port
+	int plain_fd = -1;
+	SSL_CTX* ctx = nullptr;
+	// when the certificate was written, to take a renewed one
+	std::filesystem::file_time_type cert_time{};
+	// written to wake the worker, see stop_server()
+	int wake[2] = { -1, -1 };
+	std::vector<Conn> event_clients;
+	std::string last_state;
+	// the last good reading of each sensor: a poll in progress drops
+	// temp_ok for a moment, the page must not blink
+	std::map<std::string, float> last_temp;
+	/* status/weather of weather.js, read in action() - never by the
+	   worker, see IPluginFiles::file_read() - null without it */
+	std::mutex wx_mtx;
+	json weather;
+	int wx_tick = 0;
+
+	/* --- the state --- */
+
+	json build_state()
+	{
+		struct Room {
+			json outputs = json::array();
+			json inputs = json::array();
+			json temps = json::array();
+		};
+		std::map<std::string, Room> rooms;
+
+		for (const auto& p : devices->pins()) {
+			json o{
+				{ "rom", p.rom },
+				{ "pin", p.pin },
+				{ "role", pin_role_str(p.role) },
+				{ "name", p.name },
+				{ "on", p.on },
+			};
+			if (p.pwm) {
+				o["pwm"] = true;
+				o["level"] = p.level;
+			}
+			if (p.output && is_output_role(p.role))
+				rooms[p.room].outputs.push_back(std::move(o));
+			else
+				rooms[p.room].inputs.push_back(std::move(o));
+		}
+		for (const auto& t : devices->temps()) {
+			json o{ { "rom", t.rom }, { "name", t.name }, { "stale", t.stale } };
+
+			o["hum"] = t.hum >= 0 ? json(t.hum) : json(nullptr);
+
+			if (t.ok)
+				last_temp[t.rom] = t.temp;
+			auto it = last_temp.find(t.rom);
+			if (it != last_temp.end())
+				o["temp"] = std::round(it->second * 10) / 10;
+			else
+				o["temp"] = nullptr;
+			rooms[t.room].temps.push_back(std::move(o));
+		}
+
+		json out = json::array();
+		// named rooms first, in order, the ones without a room last
+		for (auto& [name, r] : rooms) {
+			if (name.empty())
+				continue;
+			out.push_back({ { "name", name }, { "outputs", r.outputs },
+				{ "inputs", r.inputs }, { "temps", r.temps } });
+		}
+		if (rooms.count("")) {
+			auto& r = rooms[""];
+			out.push_back({ { "name", "" }, { "outputs", r.outputs },
+				{ "inputs", r.inputs }, { "temps", r.temps } });
+		}
+		json meters = json::array();
+		for (const auto& m : devices->meters())
+			meters.push_back({ { "rom", m.rom }, { "name", m.name },
+				{ "power", m.seen ? json(m.power) : json(nullptr) }, { "total", m.total } });
+
+		json state{ { "rooms", out }, { "meters", meters } };
+		std::lock_guard<std::mutex> lk(wx_mtx);
+		state["weather"] = weather;
+		return state;
+	}
+
+	/* --- requests --- */
+
+	static std::string response(int code, const char* reason, const std::string& type,
+		const std::string& body, const std::string& extra = "")
+	{
+		return std::format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n"
+			"Cache-Control: no-cache\r\nConnection: close\r\n{}\r\n{}",
+			code, reason, type, body.size(), extra, body);
+	}
+
+	static std::string error(int code, const char* reason)
+	{
+		return response(code, reason, "text/plain; charset=utf-8", std::string(reason) + "\n");
+	}
+
+	static std::string json_reply(const json& j)
+	{
+		return response(200, "OK", "application/json", j.dump());
+	}
+
+	// reads one request, false when there is none to answer
+	static bool read_request(Conn& conn, Request& req)
+	{
+		std::string data;
+		char buf[4096];
+		size_t head_end;
+
+		while ((head_end = data.find("\r\n\r\n")) == std::string::npos) {
+			if (data.size() > MAX_REQUEST)
+				return false;
+			ssize_t n = conn_recv(conn, buf, sizeof(buf));
+			if (n <= 0)
+				return false;
+			data.append(buf, (size_t)n);
+		}
+
+		std::istringstream head(data.substr(0, head_end));
+		std::string line;
+		std::string version;
+
+		if (!std::getline(head, line))
+			return false;
+		std::istringstream first(line);
+		first >> req.method >> req.path >> version;
+		if (req.method.empty() || req.path.empty() || req.path[0] != '/')
+			return false;
+		while (std::getline(head, line)) {
+			if (!line.empty() && line.back() == '\r')
+				line.pop_back();
+			size_t c = line.find(':');
+			if (c == std::string::npos)
+				continue;
+			std::string k = line.substr(0, c);
+			std::transform(k.begin(), k.end(), k.begin(), ::tolower);
+			size_t v = line.find_first_not_of(' ', c + 1);
+			req.headers[k] = v == std::string::npos ? "" : line.substr(v);
+		}
+
+		size_t len = 0;
+		auto it = req.headers.find("content-length");
+		if (it != req.headers.end())
+			len = std::strtoul(it->second.c_str(), nullptr, 10);
+		if (len > MAX_REQUEST)
+			return false;
+		req.body = data.substr(head_end + 4);
+		while (req.body.size() < len) {
+			ssize_t n = conn_recv(conn, buf, sizeof(buf));
+			if (n <= 0)
+				return false;
+			req.body.append(buf, (size_t)n);
+		}
+		req.body.resize(len);
+		// the query is of no use to any of the paths
+		size_t q = req.path.find('?');
+		if (q != std::string::npos)
+			req.path.erase(q);
+		return true;
+	}
+
+	std::string serve_file(const Config& c, const std::string& path)
+	{
+		std::string rel = path == "/" ? "index.html" : path.substr(1);
+
+		if (rel.find("..") != std::string::npos)
+			return error(403, "Forbidden");
+		std::filesystem::path p = std::filesystem::path(c.root) / rel;
+		std::error_code ec;
+		if (!std::filesystem::is_regular_file(p, ec))
+			return error(404, "Not Found");
+		std::ifstream f(p, std::ios::binary);
+		if (!f)
+			return error(404, "Not Found");
+		std::ostringstream ss;
+		ss << f.rdbuf();
+		return response(200, "OK", content_type(p), ss.str());
+	}
+
+	// the value of a member when it is there with that type
+	static bool get(const json& j, const char* key, std::string& v)
+	{
+		auto it = j.find(key);
+		if (it == j.end() || !it->is_string())
+			return false;
+		v = it->get<std::string>();
+		return true;
+	}
+	static bool get(const json& j, const char* key, int& v)
+	{
+		auto it = j.find(key);
+		if (it == j.end() || !it->is_number_integer())
+			return false;
+		v = it->get<int>();
+		return true;
+	}
+	static bool get(const json& j, const char* key, bool& v)
+	{
+		auto it = j.find(key);
+		if (it == j.end() || !it->is_boolean())
+			return false;
+		v = it->get<bool>();
+		return true;
+	}
+
+	std::string set_pin(const json& j)
+	{
+		std::string rom;
+		int pin = -1;
+		bool on = false;
+		int level = -1;
+
+		// on/off, or for a PWM output a level instead
+		bool by_level = get(j, "level", level);
+		if (!get(j, "rom", rom) || !get(j, "pin", pin) || (!by_level && !get(j, "on", on)))
+			return error(400, "Bad Request");
+		if (by_level && (level < 0 || level > 100))
+			return error(400, "Bad Request");
+
+		for (const auto& p : devices->pins()) {
+			if (p.rom != rom || p.pin != pin)
+				continue;
+			if (!p.output || !is_output_role(p.role))
+				return error(403, "Forbidden");
+			auto* d = dynamic_cast<IDS2408*>(devices->get_dev(rom_to_code(rom)));
+			if (!d)
+				return error(404, "Not Found");
+			if (by_level) {
+				if (!p.pwm)
+					return error(400, "Bad Request");
+				// coverity[sleep] - a bus transaction, on this thread only
+				if (d->level_set((uint8_t)pin, (uint8_t)level) != 0xAA)
+					return error(502, "Bad Gateway");
+				logger->info(std::format("web: {}.{} level {}", rom, pin, level));
+				dirty = true;
+				return json_reply(json{ { "ok", true } });
+			}
+			// coverity[sleep] - a bus transaction, on this thread only
+			if (d->pin_switch((uint8_t)pin, on ? ON : OFF) != 0)
+				return error(502, "Bad Gateway");
+			logger->info(std::format("web: {}.{} {}", rom, pin, on ? "on" : "off"));
+			dirty = true;
+			return json_reply(json{ { "ok", true } });
+		}
+		return error(404, "Not Found");
+	}
+
+	std::string set_role(const json& j)
+	{
+		std::string name;
+		bool on = false;
+
+		if (!get(j, "role", name) || !get(j, "on", on))
+			return error(400, "Bad Request");
+		auto role = pin_role_parse(std::move(name));
+		if (!role || !is_output_role(*role))
+			return error(400, "Bad Request");
+		int failed = devices->role_switch(*role, on);
+		logger->info(std::format("web: all {} {}", pin_role_str(*role), on ? "on" : "off"));
+		dirty = true;
+		return json_reply(json{ { "ok", failed == 0 }, { "failed", failed } });
+	}
+
+	bool authorized(const Config& c, const Request& req) const
+	{
+		/* what a browser fetches without credentials to install the
+		   page as an app: nothing in there to protect */
+		static const char* open[] = { "/manifest.webmanifest", "/icon.svg",
+			"/icon-192.png", "/icon-512.png", "/apple-touch-icon.png" };
+
+		if (c.auth.empty())
+			return true;
+		if (req.method == "GET" &&
+		    std::find(std::begin(open), std::end(open), req.path) != std::end(open))
+			return true;
+		auto it = req.headers.find("authorization");
+		return it != req.headers.end() && it->second == "Basic " + base64(c.auth);
+	}
+
+	// answers one connection; true when it was kept as an event client
+	bool handle(Conn& fd)
+	{
+		Request req;
+		Config c;
+
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			c = cfg;
+		}
+		if (!read_request(fd, req)) {
+			send_all(fd, error(400, "Bad Request"));
+			return false;
+		}
+		if (!authorized(c, req)) {
+			send_all(fd, response(401, "Unauthorized", "text/plain", "Unauthorized\n",
+				"WWW-Authenticate: Basic realm=\"in10d\"\r\n"));
+			return false;
+		}
+
+		std::string out;
+		if (req.method == "GET" && req.path == "/api/state") {
+			out = json_reply(build_state());
+		} else if (req.method == "GET" && req.path == "/api/events") {
+			if (event_clients.size() >= MAX_EVENT_CLIENTS) {
+				send_all(fd, error(503, "Service Unavailable"));
+				return false;
+			}
+			std::string s = build_state().dump();
+			if (!send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+					"Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+					"retry: 3000\n\ndata: " + s + "\n\n"))
+				return false;
+			event_clients.push_back(fd);
+			fd = Conn();
+			return true;
+		} else if (req.method == "POST" && (req.path == "/api/pin" || req.path == "/api/role")) {
+			json j = json::parse(req.body, nullptr, false);
+			if (!j.is_object())
+				out = error(400, "Bad Request");
+			else
+				out = req.path == "/api/pin" ? set_pin(j) : set_role(j);
+		} else if (req.method == "GET" && req.path.rfind("/api/", 0) != 0) {
+			out = serve_file(c, req.path);
+		} else {
+			out = error(404, "Not Found");
+		}
+		send_all(fd, out);
+		return false;
+	}
+
+	/* --- the plain HTTP port next to HTTPS --- */
+
+	// the host of a Host header, without its port; empty when it is
+	// not a plain name or address (it goes into a Location header)
+	static std::string host_of(const std::string& h)
+	{
+		std::string host = h;
+
+		if (!host.empty() && host[0] == '[') {
+			size_t e = host.find(']');
+			host = e == std::string::npos ? "" : host.substr(0, e + 1);
+		} else {
+			size_t c = host.find(':');
+			if (c != std::string::npos)
+				host.erase(c);
+		}
+		for (char ch : host)
+			if (!std::isalnum((unsigned char)ch) && !std::strchr(".-_[]:", ch))
+				return "";
+		return host;
+	}
+
+	// SHA-256 of the CA certificate as AB:CD:..., empty without one
+	static std::string fingerprint(const std::string& path)
+	{
+		std::string out;
+#ifdef WEB_TLS
+		FILE* f = std::fopen(path.c_str(), "r");
+		if (!f)
+			return out;
+		X509* x = PEM_read_X509(f, nullptr, nullptr, nullptr);
+		std::fclose(f);
+		unsigned char md[EVP_MAX_MD_SIZE];
+		unsigned int len = 0;
+		if (x && X509_digest(x, EVP_sha256(), md, &len) == 1)
+			for (unsigned int i = 0; i < len; i++)
+				out += std::format("{}{:02X}", i ? ":" : "", md[i]);
+		X509_free(x);
+		ERR_clear_error();
+#else
+		(void)path;
+#endif
+		return out;
+	}
+
+	std::string setup_page(const Config& c, const std::string& https_url)
+	{
+		std::string fp = fingerprint(c.ca);
+		std::string body = std::format(R"(<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>in10d setup</title>
+<style>body{{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:0 1rem}}
+a.b{{display:block;margin:1rem 0;padding:.8rem;border-radius:.5rem;background:#f59e0b;color:#000;text-align:center;text-decoration:none;font-weight:600}}
+code{{word-break:break-all;font-size:.85rem}}</style></head><body>
+<h1>in10d</h1>
+<p>To open in10d securely this device has to trust its certificate once.</p>
+{}
+<a class="b" href="{}">Open in10d</a>
+</body></html>
+)", fp.empty() ? std::string("<p>No CA certificate configured (<code>ca</code>).</p>") :
+			std::format(R"(<a class="b" href="/ca.crt">1. Download the certificate</a>
+<p>2. Install it as a <b>CA certificate</b>. Android: Settings &gt; Security &gt;
+Encryption &amp; credentials &gt; Install a certificate &gt; CA certificate.
+iOS: Settings &gt; Profile Downloaded &gt; Install, then General &gt; About &gt;
+Certificate Trust Settings &gt; full trust.</p>
+<p>3. Before installing, check that its SHA-256 fingerprint is the one
+<code>web-cert.sh</code> printed on the board:<br><code>{}</code></p>)", fp),
+			https_url);
+
+		return response(200, "OK", "text/html; charset=utf-8", body);
+	}
+
+	// one request on the plain port: the CA certificate, the setup page
+	// or a redirect to HTTPS - never the page or the API
+	void handle_plain(Conn& conn)
+	{
+		Request req;
+		Config c;
+
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			c = cfg;
+		}
+		if (!read_request(conn, req) || req.method != "GET") {
+			send_all(conn, error(400, "Bad Request"));
+			return;
+		}
+		auto h = req.headers.find("host");
+		std::string host = h == req.headers.end() ? "" : host_of(h->second);
+		if (host.empty()) {
+			send_all(conn, error(400, "Bad Request"));
+			return;
+		}
+		std::string https = std::format("https://{}{}", host,
+			c.port == 443 ? std::string() : ":" + std::to_string(c.port));
+
+		if (req.path == "/ca.crt") {
+			std::ifstream f(c.ca, std::ios::binary);
+			std::ostringstream ss;
+			if (c.ca.empty() || !f) {
+				send_all(conn, error(404, "Not Found"));
+				return;
+			}
+			ss << f.rdbuf();
+			send_all(conn, response(200, "OK", "application/x-x509-ca-cert", ss.str(),
+				"Content-Disposition: attachment; filename=\"in10d-ca.crt\"\r\n"));
+		} else if (req.path == "/" || req.path == "/setup") {
+			send_all(conn, setup_page(c, https + "/"));
+		} else {
+			send_all(conn, response(301, "Moved Permanently", "text/plain", "",
+				"Location: " + https + req.path + "\r\n"));
+		}
+	}
+
+	/* --- the server --- */
+
+	void push_state(bool force)
+	{
+		if (event_clients.empty())
+			return;
+		std::string s = build_state().dump();
+		if (!force && s == last_state)
+			return;
+		last_state = s;
+		broadcast("data: " + s + "\n\n");
+	}
+
+	void broadcast(const std::string& msg)
+	{
+		for (auto it = event_clients.begin(); it != event_clients.end(); ) {
+			if (send_all(*it, msg)) {
+				++it;
+				continue;
+			}
+			conn_close(*it);
+			it = event_clients.erase(it);
+		}
+	}
+
+	void accept_one(bool plain)
+	{
+		int fd = ::accept4(plain ? plain_fd : listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+		timeval tv{ RECV_TIMEOUT_S, 0 };
+
+		if (fd < 0)
+			return;
+		// without the timeouts one slow client would stall the server
+		if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+		    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+			logger->warn(std::format("web: socket timeout: {}", std::strerror(errno)));
+			::close(fd);
+			return;
+		}
+		Conn c{ fd, nullptr };
+		if (plain) {
+			handle_plain(c);
+			conn_close(c);
+			return;
+		}
+#ifdef WEB_TLS
+		if (ctx) {
+			c.ssl = SSL_new(ctx);
+			if (!c.ssl || SSL_set_fd(c.ssl, fd) != 1 || SSL_accept(c.ssl) != 1) {
+				// plain HTTP, an untrusted certificate, a port scan
+				ERR_clear_error();
+				if (c.ssl)
+					SSL_free(c.ssl);
+				c.ssl = nullptr;
+				conn_close(c);
+				return;
+			}
+		}
+#endif
+		if (!handle(c))
+			conn_close(c);
+	}
+
+	void run()
+	{
+		using clock = std::chrono::steady_clock;
+		auto last_build = clock::now();
+		auto last_ping = clock::now();
+		sigset_t pipe;
+
+		// SSL_write() cannot pass MSG_NOSIGNAL: a client gone in the
+		// middle of a write must not kill the daemon. Blocked for this
+		// thread only, a SIGPIPE raised here then stays pending.
+		sigemptyset(&pipe);
+		sigaddset(&pipe, SIGPIPE);
+		pthread_sigmask(SIG_BLOCK, &pipe, nullptr);
+
+		while (!stop) {
+			// plain_fd -1 is skipped by poll()
+			std::vector<pollfd> fds{ { listen_fd, POLLIN, 0 }, { wake[0], POLLIN, 0 },
+				{ plain_fd, POLLIN, 0 } };
+			for (const Conn& c : event_clients)
+				fds.push_back({ c.fd, POLLIN, 0 });
+
+			int n = ::poll(fds.data(), fds.size(), 1000);
+			if (stop)
+				break;
+			if (n > 0) {
+				// an event client only ever sends when it goes away
+				for (size_t i = 3; i < fds.size(); i++) {
+					if (!fds[i].revents)
+						continue;
+					for (auto it = event_clients.begin(); it != event_clients.end(); ++it) {
+						if (it->fd != fds[i].fd)
+							continue;
+						conn_close(*it);
+						event_clients.erase(it);
+						break;
+					}
+				}
+				if (fds[0].revents & POLLIN)
+					accept_one(false);
+				if (fds[2].revents & POLLIN)
+					accept_one(true);
+			}
+
+			auto now = clock::now();
+			if (dirty.exchange(false) || now - last_build >= std::chrono::seconds(REFRESH_S)) {
+				last_build = now;
+				push_state(false);
+			}
+			if (now - last_ping >= std::chrono::seconds(PING_S)) {
+				last_ping = now;
+				broadcast(": ping\n\n");
+			}
+		}
+	}
+
+	int open_listen(const Config& c, int port_no)
+	{
+		addrinfo hints{};
+		addrinfo* res = nullptr;
+		std::string port = std::to_string(port_no);
+		int fd = -1;
+
+		hints.ai_family = c.bind.empty() ? AF_INET6 : AF_UNSPEC;
+		hints.ai_socktype = SOCK_STREAM;
+		hints.ai_flags = AI_PASSIVE;
+		int rc = getaddrinfo(c.bind.empty() ? nullptr : c.bind.c_str(), port.c_str(), &hints, &res);
+		if (rc != 0 && c.bind.empty()) {
+			// no IPv6 at all
+			hints.ai_family = AF_INET;
+			rc = getaddrinfo(nullptr, port.c_str(), &hints, &res);
+		}
+		if (rc != 0) {
+			logger->error(std::format("web: {}:{}: {}", c.bind, port_no, gai_strerror(rc)));
+			return -1;
+		}
+		for (addrinfo* a = res; a; a = a->ai_next) {
+			fd = ::socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
+			if (fd < 0)
+				continue;
+			int one = 1, zero = 0;
+			// without it only a restart soon after a stop may fail to bind
+			if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0)
+				logger->warn(std::format("web: SO_REUSEADDR: {}", std::strerror(errno)));
+			// "" is every address, IPv4 too
+			if (a->ai_family == AF_INET6 && c.bind.empty())
+				if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) != 0)
+					logger->warn(std::format("web: IPv6 only, {}", std::strerror(errno)));
+			if (::bind(fd, a->ai_addr, a->ai_addrlen) == 0 && ::listen(fd, 8) == 0)
+				break;
+			::close(fd);
+			fd = -1;
+		}
+		freeaddrinfo(res);
+		if (fd < 0)
+			logger->error(std::format("web: cannot listen on {}:{}: {}", c.bind, port_no,
+				std::strerror(errno)));
+		return fd;
+	}
+
+	// the TLS context of the config, false when it cannot be had
+	bool tls_init(const Config& c)
+	{
+		if (c.cert.empty() && c.key.empty())
+			return true;
+#ifdef WEB_TLS
+		auto fail = [&](const char* what, const std::string& file) {
+			char err[256] = "";
+			ERR_error_string_n(ERR_get_error(), err, sizeof(err));
+			ERR_clear_error();
+			logger->error(std::format("web: {} {}: {}", what, file, err));
+			SSL_CTX_free(ctx);
+			ctx = nullptr;
+			return false;
+		};
+		ctx = SSL_CTX_new(TLS_server_method());
+		if (!ctx)
+			return fail("no TLS context for", c.cert);
+		SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+		if (SSL_CTX_use_certificate_chain_file(ctx, c.cert.c_str()) != 1)
+			return fail("certificate", c.cert);
+		if (SSL_CTX_use_PrivateKey_file(ctx, c.key.c_str(), SSL_FILETYPE_PEM) != 1 ||
+		    SSL_CTX_check_private_key(ctx) != 1)
+			return fail("key", c.key);
+		return true;
+#else
+		logger->error("web: cert and key given, but built without OpenSSL: not started");
+		return false;
+#endif
+	}
+
+	void tls_free()
+	{
+#ifdef WEB_TLS
+		SSL_CTX_free(ctx);
+#endif
+		ctx = nullptr;
+	}
+
+	void start_server()
+	{
+		Config c;
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			c = cfg;
+		}
+		std::error_code ec;
+		cert_time = std::filesystem::last_write_time(c.cert, ec);
+		// never plain HTTP where HTTPS was asked for
+		if (!tls_init(c))
+			return;
+		listen_fd = open_listen(c, c.port);
+		if (listen_fd < 0) {
+			tls_free();
+			return;
+		}
+		// the way in to HTTPS; without it HTTPS works all the same
+		if (ctx && c.http_port > 0)
+			plain_fd = open_listen(c, c.http_port);
+		if (::pipe2(wake, O_CLOEXEC) != 0) {
+			::close(listen_fd);
+			if (plain_fd >= 0)
+				::close(plain_fd);
+			listen_fd = plain_fd = -1;
+			tls_free();
+			return;
+		}
+		stop = false;
+		dirty = true;
+		worker = std::thread([this] { run(); });
+		logger->info(std::format("web: {} on {}:{}", ctx ? "https" : "http",
+			c.bind.empty() ? "*" : c.bind, c.port));
+		if (plain_fd >= 0)
+			logger->info(std::format("web: the CA certificate over http on {}:{}",
+				c.bind.empty() ? "*" : c.bind, c.http_port));
+	}
+
+	void stop_server()
+	{
+		if (!worker.joinable())
+			return;
+		stop = true;
+		if (::write(wake[1], "x", 1) < 0) {
+			// the poll times out within a second anyway
+		}
+		worker.join();
+		for (Conn& c : event_clients)
+			conn_close(c);
+		event_clients.clear();
+		tls_free();
+		last_state.clear();
+		::close(listen_fd);
+		if (plain_fd >= 0)
+			::close(plain_fd);
+		::close(wake[0]);
+		::close(wake[1]);
+		listen_fd = plain_fd = wake[0] = wake[1] = -1;
+	}
+
+public:
+	void info() override
+	{
+		std::cout << "Web Version 1.0" << std::endl;
+	}
+
+	void init(ILogger* logger, IDevices* devices) override
+	{
+		this->logger = logger;
+		this->devices = devices;
+		// the server starts with the config, see config_set()
+	}
+
+	void exit() override
+	{
+		stop_server();
+		logger = nullptr;
+		devices = nullptr;
+	}
+
+	json config_get() const override
+	{
+		std::lock_guard<std::mutex> lk(mtx);
+
+		return json{ { "port", cfg.port }, { "bind", cfg.bind },
+			{ "root", cfg.root }, { "auth", cfg.auth },
+			{ "cert", cfg.cert }, { "key", cfg.key },
+			{ "http_port", cfg.http_port }, { "ca", cfg.ca } };
+	}
+
+	void config_set(const json& j) override
+	{
+		Config c;
+
+		if (j.is_object()) {
+			get(j, "port", c.port);
+			get(j, "bind", c.bind);
+			get(j, "root", c.root);
+			get(j, "auth", c.auth);
+			get(j, "cert", c.cert);
+			get(j, "key", c.key);
+			get(j, "http_port", c.http_port);
+			get(j, "ca", c.ca);
+		}
+		if (c.http_port < 0 || c.http_port > 65535 || c.http_port == c.port) {
+			if (c.http_port)
+				logger->error(std::format("web: http_port {} not usable, none", c.http_port));
+			c.http_port = 0;
+		}
+		if (c.port < 0 || c.port > 65535) {
+			logger->error(std::format("web: port {} out of range, 8080 it is", c.port));
+			c.port = Config().port;
+		}
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			// root and auth are read per request, the address and
+			// the certificate need a new socket
+			std::error_code ec;
+			bool renewed = !c.cert.empty() &&
+				std::filesystem::last_write_time(c.cert, ec) != cert_time;
+			if (worker.joinable() && c.port == cfg.port && c.bind == cfg.bind &&
+			    c.cert == cfg.cert && c.key == cfg.key && c.http_port == cfg.http_port &&
+			    !renewed) {
+				cfg = std::move(c);
+				return;
+			}
+			cfg = std::move(c);
+		}
+		stop_server();
+		start_server();
+	}
+
+	/* "tmin -1.8\n...fetched 10:00, next 13:00\n" into an object; while
+	   there are no values only {"status": "waiting"} or the error, so the
+	   page can tell why; null without the file */
+	static json parse_weather(const std::string& text)
+	{
+		static const char* keys[] = { "tmin", "tmax", "temp", "rain", "rain_prob",
+			"sun", "clouds" };
+		std::istringstream in(text);
+		std::string line;
+		json w = json::object();
+
+		while (std::getline(in, line)) {
+			size_t sp = line.find(' ');
+			if (sp == std::string::npos)
+				continue;
+			std::string k = line.substr(0, sp), v = line.substr(sp + 1);
+			if (k == "fetched") {
+				w["fetched"] = v.substr(0, v.find(','));
+				continue;
+			}
+			if (std::find_if(std::begin(keys), std::end(keys),
+					[&](const char* x) { return k == x; }) == std::end(keys))
+				continue;
+			char* end = nullptr;
+			double d = std::strtod(v.c_str(), &end);
+			w[std::move(k)] = end != v.c_str() ? json(std::round(d * 10) / 10) : json(nullptr);
+		}
+		if (w.contains("tmin"))
+			return w;
+		std::string first = text.substr(0, text.find('\n'));
+		return first.empty() ? json(nullptr) : json{ { "status", first } };
+	}
+
+	void read_weather()
+	{
+		char buf[512];
+		int n = files ? files->file_read("status/weather", buf, sizeof(buf)) : -ENOENT;
+		json w = n > 0 ? parse_weather(std::string(buf, (size_t)n)) : json(nullptr);
+
+		std::lock_guard<std::mutex> lk(wx_mtx);
+		if (w != weather) {
+			weather = std::move(w);
+			dirty = true;
+		}
+	}
+
+	int action(const ActionEvent& ev) override
+	{
+		switch (ev.code) {
+		case ACT_PERIODIC_SECOND:
+			// weather.js changes it a few times a day at most
+			if (wx_tick++ % 600 == 0)
+				read_weather();
+			return 0;
+		case ACT_READY:
+			read_weather();
+			dirty = true;
+			return 0;
+		case ACT_DEV_CHANGE:
+			dirty = true;
+			return 0;
+		default:
+			return 0;
+		}
+	}
+};
+
+extern "C" Plugin* create_plugin() {
+	return new Web();
+}
+
+extern "C" void destroy_plugin(Plugin* p) {
+	delete p;
+}
