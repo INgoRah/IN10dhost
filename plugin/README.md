@@ -142,6 +142,10 @@ Available to scripts:
 | `ow.is_dark([room])` | the flag in effect: the astro flag, or for a room its own while it has one |
 | `ow.file_add(path, size)` | add a file to the file system, e.g. `"status/my_stuff"`, true when it could be added (see [Files](#files)) |
 | `ow.file_remove(path)` | remove one of the script's files again |
+| `ow.file_read(path)` | read a file of any plugin or script as a string, e.g. `"fritzbox/home"`; `null` when it fails. A file of the calling script itself gives `null` (it is running already) |
+| `ow.config_set(key, value)` | set one of the script's [options](#script-options) to any JSON value, `undefined` removes it; saved with the config when in10dfs stops |
+| `ow.http_post(url, body, opts, cb)` | the same as a POST of `body`; `opts` (or `null`): `headers` as `["Name: value", ...]`, `user` and `password` for basic or digest authentication, whichever the server asks for. Redirects are not followed |
+| `ow.probe(ip, ports, cb)` | is an IPv4 address there: an ICMP echo and a TCP connect to each of `ports` (at most 4; `null`: 62078, which an iPhone answers asleep too), in the background; a reply or a refused connection counts. `cb(1, "icmp"\|"tcp")` or `cb(0, "")` within 1.5 s. Needs no libcurl; ICMP needs root or `net.ipv4.ping_group_range` |
 | `ow.http_get(url, cb)` | fetch an `http://` or `https://` URL in the background; `cb(status, body)` gets the HTTP status and the answer (at most 512 KB), or `0` and the error text when it failed (15 s timeout). The callback comes with one of the next events, within about a second of the answer, under the usual 200 ms limit. `true` when queued, `false` with 8 requests pending already or without libcurl at build time. A reload of the script drops its pending callbacks |
 
 An unknown role throws a `RangeError`. For an input `on` is its sensed
@@ -227,6 +231,55 @@ forever.
   start, a failed fetch again every 10 minutes; with `iobroker` set also pushed there
   through simple-api. Logs an event line per reading. Options in the
   script's header, needs `ow.http_get()`
+- [fritzbox.js](fritzbox.js): a FRITZ!Box over TR-064, polled every
+  `interval` minutes (default 5): the internet traffic in total
+  (`fritzbox/rx_bytes`, `tx_bytes`), since the poll before and over the
+  last 15 minutes in kbit/s (`rx_rate`, `tx_rate`, `rx_avg15`,
+  `tx_avg15`), and the `devices` to watch, by IP address or name:
+  `fritzbox/devices/<entry>/active`, `seen`, `via`, `ip`, `name`, `mac`,
+  an event when one comes or goes. Presence: a device is there while
+  the box lists it active or it answers a probe from the board
+  (`ow.probe()`, every `probe_interval` seconds, 60) - also behind
+  another router or mesh - and away only after `hold` minutes (15)
+  without either, for iPhones that drop off the WLAN while asleep;
+  `fritzbox/devices/present` lists the ones present; with `users`
+  (`{"anna": ["phone-anna", "watch-anna"], ...}`, their devices watched
+  too) `fritzbox/users/<user>/present` and `since`, `fritzbox/users/home`
+  who is in, and `fritzbox/home` 1 while anyone is at home, 0 when all
+  are away (events `fritzbox user=anna home=1`, `fritzbox home=0`); `fritzbox/devices/list` has every device online,
+  watched or not, as `<ip> <mac> <name>` lines. `fritzbox/wlan` is 1
+  while the WLAN is on; writing 0 or 1 switches 2.4 and 5 GHz together
+  (option `wlan`, `[1, 2]`), the guest network stays as it is. By
+  itself: a light switched (watched by its state, so also one the
+  owSlave switches itself or a PWM one), a motion detector or a button
+  (pin roles light, motion, button) switches it on - the box is asked
+  first, its WLAN may have gone off since the last poll - and counts as
+  someone at home;
+  it goes off after `wlan_off_away` minutes (30) with nobody at home
+  (with `users` only), and at `night` ("23:00-06:00") when `rx_avg15`
+  is below `wlan_off_night` kbit/s (2000) and nothing moved for
+  `wlan_quiet` minutes (30) - never sooner than that after it came on.
+  While it is off the hold time stands still, so phones that drop off
+  with it do not make anyone leave. Any TR-064 action can be tried by writing it as
+  JSON to `fritzbox/call` and reading the answer from there.
+  `status/fritzbox` shows it all. Needs a box user (`user`,
+  `password`), "access for applications" on, FRITZ!OS 7.10 or later for
+  the devices, and `ow.http_post()`. The traffic comes from the box's
+  UPnP status (64 bit counters, "transmit status information over
+  UPnP"), without it from TR-064's 32 bit counters
+- [presence.js](presence.js): an output (`rom`, `pin`, by default
+  29.0200FDFF6677F8 pin 2, e.g. the hot water circulation) on for
+  `duration` minutes (3) at the `times` of the day (`["06:00",
+  "12:00", "18:00"]`), each once a day, when someone is at home by
+  `fritzbox/home` (option `home_file`; without the file as if someone
+  were). The first time is the morning: it starts with the first light
+  switched, motion or button (pin roles) after it and before the next
+  time, or not at all that day. `presence/vacation` 1 stops all of it;
+  written by hand or the web card's switch, kept in the script's options
+  and readable by other scripts with `ow.file_read("presence/vacation")`.
+  Writing 1 to `presence/run` runs it now, 0 stops it. `status/presence`
+  and the web card show the next run, the last and what was skipped
+  (events `presence run=...`, `presence skip=<time> reason=...`)
 
 Running scripts needs `libqjs0` installed on the target (it is in
 `trixie-backports` for Debian 13). Without quickjs at build time the
@@ -442,6 +495,38 @@ the port can switch, so keep it in the LAN or set `auth` (it is
 readable below `settings/plugins/web/` like every plugin setting).
 Without HTTPS the password goes over the network readable.
 
+### Cards of other plugins (Devices tab)
+
+Any plugin or script can put cards on the page: a file of its own
+below `web/` (e.g. `web/fritzbox`) that reads as a card or a list of
+them. The "Devices" tab shows them, it is there only while one exists.
+
+```json
+[ { "title": "Network", "order": 20,
+    "rows": [ { "label": "WLAN", "on": true, "switch": "fritzbox/wlan" },
+              { "label": "anna", "value": "home since 18:05", "on": true },
+              { "label": "Internet", "value": "2.7 Mbit/s" } ] } ]
+```
+
+A row has a `label` and a `value` (text or a number), optionally `on`
+(a dot, coloured when true) and `switch`: a file, the row is a switch
+then and writes `1` or `0` to it - only files a card names can be
+written that way. Cards are sorted by `order` (100 without), read every
+2 seconds and right after a switch; at most 16 KB a file, 64 rows a
+card. From a script:
+
+```js
+ow.file_add("web/pump", 1024);
+function onRead(path) {
+    if (path == "web/pump")
+        return JSON.stringify({ title: "Pump", rows: [
+            { label: "Running", on: running, switch: "pump/on" } ] });
+}
+```
+
+[fritzbox.js](fritzbox.js) shows the network with the WLAN switch, the
+people and the watched devices there.
+
 ### HTTPS
 
 With `cert` and `key` (PEM files) the port speaks HTTPS only. If they
@@ -491,10 +576,11 @@ The API, for anything else that wants it:
 
 | request | |
 |---|---|
-| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js |
+| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}, "panels": [{"id", "title", "order", "rows"}]}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js |
 | `GET /api/events` | the same as server-sent events, on every change |
 | `POST /api/pin` | `{"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}`, outputs with a role only; a PWM output also `{"rom": ..., "pin": 3, "level": 40}` (0..100) |
 | `POST /api/role` | `{"role": "light", "on": false}`, every output of that role |
+| `POST /api/file` | `{"path": "fritzbox/wlan", "value": false}`, the switch of a card; 403 for a file no card names |
 
 The page is [web/index.html](../web/index.html), no framework; any
 other file in `root` is served as well. With its
@@ -533,4 +619,7 @@ touch    /mnt/1wire/settings/plugins/jsengine/door_bell/options/new   # then wri
 ```
 
 A write is live: the script's next `ow.config()` sees it, without a
-reload. `path` is read only.
+reload. `path` is read only. A script can set its own options too, with
+`ow.config_set()`, e.g. a state it should keep over a restart. Like
+everything else in the config they are saved when in10dfs stops, not
+when they are set; a power cut loses them.

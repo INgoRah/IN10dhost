@@ -482,7 +482,6 @@ std::vector<OwDev*> OwDevices::twins(const OwDev* dev)
 IDev* OwDevices::get_dev(uint64_t targetCode)
 {
 	OwDev* dev = find(targetCode);
-	logger.info(std::format("get_dev for code {:012X} found dev {}", targetCode, dev ? dev->rom : "null"));
 	return static_cast<IDev*>(dev);
 }
 
@@ -598,6 +597,10 @@ int OwDevices::unplug(const string& rom)
 
 std::vector<OwDev*> OwDevices::list_devices(int bus)
 {
+	// before the busses are set up (or a bus out of range): none, not
+	// a read past the vector
+	if (bus < 0 || (size_t)bus >= cache.busses.size())
+		return {};
 	return cache.busses[bus].devices;
 }
 

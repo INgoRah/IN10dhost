@@ -99,6 +99,12 @@ public:
 	   thread of the plugin's own waiting for it can deadlock with
 	   exit(). */
 	virtual int file_read(const string& path, char* buf, size_t size) = 0;
+	/* The paths of all plugins' files below prefix ("web/"), sorted */
+	virtual std::vector<string> file_list(const string& prefix)
+	{
+		(void)prefix;
+		return {};
+	}
 };
 
 class Plugin {

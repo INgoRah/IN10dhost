@@ -48,6 +48,35 @@ struct gpiod_line *line;
 #endif
 
 extern void fs_init(fuse_operations* fs_ops);
+extern void fs_stop();
+
+/* the signal that stopped the daemon, 0 for none */
+static volatile sig_atomic_t stop_signal = 0;
+
+/* systemd's SIGTERM (and ^C, a hang-up) is an orderly stop: the loop
+   ends, the file system goes away (libfuse unmounts lazily, open files
+   do not keep it), the config is saved, exit 0. With libfuse's own
+   handler fuse_main() would return 8 for it, read as a crash. */
+static void stop_handler(int sig)
+{
+	stop_signal = sig;
+	fs_stop();
+}
+
+/* installed before fuse_main(): libfuse sets its own handlers only
+   where a signal has the default one */
+static void stop_handlers_set()
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = stop_handler;
+	sigemptyset(&sa.sa_mask);
+	// no SA_RESTART: the read() on /dev/fuse returns, the loop sees it
+	for (int sig : { SIGTERM, SIGINT, SIGHUP })
+		if (sigaction(sig, &sa, nullptr) != 0)
+			perror("sigaction");
+}
 
 struct fuse_operations fs_ops = {};
 DS2482 ds("/dev/i2c-0", 0x18);
@@ -351,9 +380,14 @@ int main(int argc, char* argv[])
 		logger.info("Soft start requested"); // TODO: not yet acted on
 	enable_rt();
 	f = setup();
+	stop_handlers_set();
 	std::thread worker(background_worker);
 	ret = fuse_main(argc, argv, &fs_ops, nullptr);
-	printf("fuse ended with %d\n", ret);
+	if (stop_signal) {
+		logger.info(std::format("stopped by signal {} (fuse_main {})", (int)stop_signal, ret));
+		ret = 0;
+	} else
+		printf("fuse ended with %d\n", ret);
 	// trigger wake up of thread
 	uint64_t v = 1;
 	if (write(wake_fd, &v, sizeof(v)) < 0) // Triggers fds[0]

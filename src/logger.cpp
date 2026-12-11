@@ -70,19 +70,24 @@ void Logger::log(LogLevel level, const std::string& msg) {
 	if (_level < level) {
 		return; // Skip messages below the current log level
 	}
+	std::string line;
 #ifndef NO_TERM
 	if (is_terminal) {
 		// Foreground: Pretty-print with labels
-		std::cout << "[" << levelToString(level) << "] " << msg << std::endl;
+		line = "[" + std::string(levelToString(level)) + "] " + msg + "\n";
 	} else {
 #endif
 		// Background: Use systemd journal prefixes
 		// systemd parses "<N>" at the start of a line as priority N,
 		// 0..7 only: VERBOSE (8) is logged as debug (7), an "<8>"
 		// would end up in the message text at the default priority
-		std::cout << "<" << std::min(static_cast<int>(level), 7) << ">" << msg << std::endl;
+		line = "<" + std::to_string(std::min(static_cast<int>(level), 7)) + ">" + msg + "\n";
 #ifndef NO_TERM
 	}
 #endif
+	// the whole line in one go: pieces of lines of other threads
+	// in between end up in the journal as "<<7>7.x ...>y ..."
+	std::lock_guard<std::mutex> lk(out_mtx);
+	std::cout << line << std::flush;
 }
 

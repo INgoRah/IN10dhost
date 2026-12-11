@@ -1644,3 +1644,868 @@ TEST_F(PluginsTest, WebWeather)
 	EXPECT_EQ(j["fetched"], "10:00");
 	plugins.cleanup();
 }
+
+/* --- fritzbox.js, against a box of its own --- */
+
+namespace {
+// Answers like a FRITZ!Box on TR-064: tr64desc.xml, the actions behind
+// a digest challenge, and the host list. One request per connection.
+class FakeBox {
+public:
+	static constexpr int PORT = 18091;
+	std::atomic<int> addon_calls{0}, auth_calls{0};
+	// the UPnP status on, as by default
+	bool igd = true;
+	// the laptop listed as active
+	std::atomic<bool> laptop_on{true};
+	// WLANConfiguration:1..3, 2.4 GHz, 5 GHz and the guests
+	std::atomic<bool> wlan[4] = { false, true, true, true };
+	std::string last_soap;
+
+	bool start()
+	{
+		fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		int one = 1;
+		if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0)
+			return false;
+		sockaddr_in a{};
+		a.sin_family = AF_INET;
+		a.sin_port = htons(PORT);
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (::bind(fd, (sockaddr*)&a, sizeof(a)) != 0 || ::listen(fd, 8) != 0)
+			return false;
+		th = std::thread([this] { run(); });
+		return true;
+	}
+	~FakeBox()
+	{
+		stop = true;
+		if (fd >= 0)
+			::shutdown(fd, SHUT_RDWR);
+		if (th.joinable())
+			th.join();
+		if (fd >= 0)
+			::close(fd);
+	}
+
+private:
+	int fd = -1;
+	std::atomic<bool> stop{false};
+	std::thread th;
+	std::mutex m;
+
+	void run()
+	{
+		while (!stop) {
+			int c = ::accept(fd, nullptr, nullptr);
+			if (c < 0)
+				return;
+			timeval tv{ 2, 0 };
+			if (setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0)
+				serve(c);
+			::close(c);
+		}
+	}
+
+	static std::string header(const std::string& req, const std::string& name)
+	{
+		std::string low = req;
+		std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+		size_t p = low.find("\r\n" + name + ":");
+		if (p == std::string::npos)
+			return "";
+		p += name.size() + 3;
+		size_t e = req.find("\r\n", p);
+		std::string v = req.substr(p, e - p);
+		v.erase(0, v.find_first_not_of(' '));
+		return v;
+	}
+
+	static void reply(int c, int status, const std::string& body, const std::string& extra = "")
+	{
+		std::string r = "HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Error")
+			+ "\r\nContent-Type: text/xml\r\nConnection: close\r\nContent-Length: "
+			+ std::to_string(body.size()) + "\r\n" + extra + "\r\n" + body;
+		(void)::send(c, r.data(), r.size(), MSG_NOSIGNAL);
+	}
+
+	static std::string soap_reply(const std::string& action, const std::string& args)
+	{
+		return "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+			"<s:Body><u:" + action + "Response xmlns:u=\"x\">" + args + "</u:" + action
+			+ "Response></s:Body></s:Envelope>";
+	}
+
+	void serve(int c)
+	{
+		std::string req;
+		char buf[4096];
+		size_t need = std::string::npos;
+
+		while (need == std::string::npos || req.size() < need) {
+			ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+			if (n <= 0)
+				return;
+			req.append(buf, (size_t)n);
+			size_t h = req.find("\r\n\r\n");
+			if (h != std::string::npos && need == std::string::npos) {
+				std::string len = header(req, "content-length");
+				need = h + 4 + (len.empty() ? 0 : std::stoul(len));
+			}
+		}
+		std::string path = req.substr(req.find(' ') + 1);
+		path = path.substr(0, path.find(' '));
+
+		if (path == "/tr64desc.xml")
+			return reply(c, 200, "<root><device><serviceList>"
+				"<service><serviceType>urn:dslforum-org:service:WANCommonInterfaceConfig:1</serviceType>"
+				"<controlURL>/upnp/control/wancommonifconfig1</controlURL></service>"
+				"<service><serviceType>urn:dslforum-org:service:Hosts:1</serviceType>"
+				"<controlURL>/upnp/control/hosts</controlURL></service>"
+				"<service><serviceType>urn:dslforum-org:service:WLANConfiguration:1</serviceType>"
+				"<controlURL>/upnp/control/wlanconfig1</controlURL></service>"
+				"<service><serviceType>urn:dslforum-org:service:WLANConfiguration:2</serviceType>"
+				"<controlURL>/upnp/control/wlanconfig2</controlURL></service>"
+				"<service><serviceType>urn:dslforum-org:service:WLANConfiguration:3</serviceType>"
+				"<controlURL>/upnp/control/wlanconfig3</controlURL></service>"
+				"</serviceList></device></root>");
+		if (path == "/igddesc.xml") {
+			if (!igd)
+				return reply(c, 404, "");
+			return reply(c, 200, "<root><device><serviceList>"
+				"<service><serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType>"
+				"<controlURL>/igdupnp/control/WANCommonIFC1</controlURL></service>"
+				"</serviceList></device></root>");
+		}
+		std::string action = header(req, "soapaction");
+		// the IGD wants no login, its counters have 64 bits
+		if (igd && path == "/igdupnp/control/WANCommonIFC1" &&
+		    action.find("#GetAddonInfos") != std::string::npos) {
+			// 1 MB down and 100 kB up per poll
+			long long k = ++addon_calls;
+			return reply(c, 200, soap_reply("GetAddonInfos",
+				"<NewByteSendRate>10</NewByteSendRate><NewTotalBytesSent>1</NewTotalBytesSent>"
+				"<NewX_AVM_DE_TotalBytesSent64>" + std::to_string(5000000000LL + k * 100000) +
+				"</NewX_AVM_DE_TotalBytesSent64><NewX_AVM_DE_TotalBytesReceived64>" +
+				std::to_string(9000000000LL + k * 1000000) + "</NewX_AVM_DE_TotalBytesReceived64>"));
+		}
+		if (path == "/devicehostlist.lua?sid=abc")
+			return reply(c, 200, "<List>"
+				"<Item><Index>1</Index><IPAddress>198.51.100.20</IPAddress><MACAddress>AA:BB:CC:00:00:01</MACAddress>"
+				"<Active>" + std::string(laptop_on ? "1" : "0") + "</Active><HostName>laptop</HostName></Item>"
+				"<Item><Index>2</Index><IPAddress>198.51.100.30</IPAddress><MACAddress>AA:BB:CC:00:00:02</MACAddress>"
+				"<Active>0</Active><HostName>Phone-Anna</HostName></Item>"
+				"<Item><Index>3</Index><IPAddress>198.51.100.5</IPAddress><MACAddress>AA:BB:CC:00:00:03</MACAddress>"
+				"<Active>1</Active><HostName>NAS box</HostName></Item>"
+				"</List>");
+		// the actions want a login, as the box does
+		std::string auth = header(req, "authorization");
+		if (auth.rfind("Digest ", 0) != 0 || auth.find("username=\"in10d\"") == std::string::npos)
+			return reply(c, 401, "", "WWW-Authenticate: Digest realm=\"F!Box SOAP-Auth\", "
+				"nonce=\"0123456789ABCDEF\", algorithm=MD5, qop=\"auth\"\r\n");
+		auth_calls++;
+		{
+			std::lock_guard<std::mutex> lk(m);
+			last_soap = req.substr(req.find("\r\n\r\n") + 4);
+		}
+		if (path.rfind("/upnp/control/wlanconfig", 0) == 0) {
+			int n = path.back() - '0';
+			if (n < 1 || n > 3)
+				return reply(c, 404, "");
+			if (action.find("#SetEnable") != std::string::npos) {
+				std::lock_guard<std::mutex> lk(m);
+				wlan[n] = last_soap.find("<NewEnable>1</NewEnable>") != std::string::npos;
+				return reply(c, 200, soap_reply("SetEnable", ""));
+			}
+			if (action.find("#GetInfo") != std::string::npos)
+				return reply(c, 200, soap_reply("GetInfo",
+					std::string("<NewEnable>") + (wlan[n] ? "1" : "0") + "</NewEnable>"
+					"<NewStatus>Up</NewStatus><NewSSID>home" + std::to_string(n) + "</NewSSID>"));
+		}
+		// TR-064 has no GetAddonInfos (the box: 401 Invalid Action), its
+		// counters wrap at 4 GB
+		if (action.find("#GetTotalBytesReceived") != std::string::npos)
+			return reply(c, 200, soap_reply("GetTotalBytesReceived",
+				"<NewTotalBytesReceived>" + std::to_string((4293500000LL + ++addon_calls * 1000000LL) % 4294967296LL) +
+				"</NewTotalBytesReceived>"));
+		if (action.find("#GetTotalBytesSent") != std::string::npos)
+			return reply(c, 200, soap_reply("GetTotalBytesSent",
+				"<NewTotalBytesSent>700</NewTotalBytesSent>"));
+		if (action.find("#X_AVM-DE_GetHostListPath") != std::string::npos)
+			return reply(c, 200, soap_reply("X_AVM-DE_GetHostListPath",
+				"<NewX_AVM-DE_HostListPath>/devicehostlist.lua?sid=abc</NewX_AVM-DE_HostListPath>"));
+		if (action.find("#GetTotalPacketsReceived") != std::string::npos)
+			return reply(c, 200, soap_reply("GetTotalPacketsReceived",
+				"<NewTotalPacketsReceived>1234567</NewTotalPacketsReceived>"));
+		reply(c, 500, "<s:Envelope><s:Body><s:Fault><detail><UPnPError>"
+			"<errorCode>401</errorCode><errorDescription>Invalid Action</errorDescription>"
+			"</UPnPError></detail></s:Fault></s:Body></s:Envelope>");
+	}
+};
+}
+
+static std::string read_file(const std::string& file)
+{
+	char buf[1024];
+	int n = plugins.file_read(file, buf, sizeof(buf) - 1);
+	return n > 0 ? std::string(buf, (size_t)n) : "";
+}
+
+TEST_F(PluginsTest, FritzboxScript)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "no jsengine";
+	FakeBox box;
+	ASSERT_TRUE(box.start());
+
+	std::string script = (std::filesystem::current_path() / "plugin/fritzbox.js").string();
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ {
+		{ "path", script },
+		{ "options", { { "url", "http://127.0.0.1:" + std::to_string(FakeBox::PORT) },
+			{ "user", "in10d" }, { "password", "secret" },
+			// 3 s, for a second poll
+			{ "interval", 0.05 },
+			{ "probe_interval", 0 },
+			{ "devices", { "198.51.100.20", "phone-anna", "gone" } } } } } }) } } } });
+	plugins.action(ACT_INITIALIZED);
+
+	std::string rx = wait_file("fritzbox/rx_bytes");
+	if (rx.empty()) {
+		std::string st = read_file("status/fritzbox");
+		plugins.cleanup();
+		if (st.find("http not available") != std::string::npos)
+			GTEST_SKIP() << "jsengine built without libcurl";
+		FAIL() << st;
+	}
+	EXPECT_EQ(rx, "9001000000\n");
+	EXPECT_EQ(read_file("fritzbox/tx_bytes"), "5000100000\n");
+	// one poll: no rate yet
+	EXPECT_EQ(read_file("fritzbox/rx_rate"), "");
+	EXPECT_EQ(read_file("fritzbox/rx_avg15"), "");
+	EXPECT_GE(box.auth_calls, 1);
+
+	// the devices, by address and by name (case does not matter)
+	std::string active;
+	for (int i = 0; i < 100 && active != "1\n"; i++) {
+		active = wait_file("fritzbox/devices/198.51.100.20/active");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(active, "1\n");
+	EXPECT_EQ(read_file("fritzbox/devices/198.51.100.20/name"), "laptop\n");
+	EXPECT_EQ(read_file("fritzbox/devices/phone-anna/active"), "0\n");
+	EXPECT_EQ(read_file("fritzbox/devices/phone-anna/ip"), "198.51.100.30\n");
+	EXPECT_EQ(read_file("fritzbox/devices/phone-anna/mac"), "AA:BB:CC:00:00:02\n");
+	// not listed by the box: not online
+	EXPECT_EQ(read_file("fritzbox/devices/gone/active"), "0\n");
+	// the WLAN, both bands on
+	std::string w;
+	for (int i = 0; i < 40 && w.empty(); i++)
+		w = wait_file("fritzbox/wlan");
+	EXPECT_EQ(w, "1\n");
+	EXPECT_LT(plugins.file_write("fritzbox/wlan", "maybe", 5), 0);
+	// off: both bands, the guests untouched
+	EXPECT_EQ(plugins.file_write("fritzbox/wlan", "off\n", 4), 4);
+	for (int i = 0; i < 100 && w != "0\n"; i++) {
+		w = wait_file("fritzbox/wlan");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(w, "0\n");
+	EXPECT_FALSE(box.wlan[1]);
+	EXPECT_FALSE(box.wlan[2]);
+	EXPECT_TRUE(box.wlan[3]);
+	EXPECT_NE(read_file("status/fritzbox").find("wlan 2 off home2\n"), std::string::npos)
+		<< read_file("status/fritzbox");
+	// one band on by hand on the box: on
+	box.wlan[2] = true;
+	for (int i = 0; i < 200 && w != "1\n"; i++) {
+		w = wait_file("fritzbox/wlan");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(w, "1\n");
+	EXPECT_EQ(plugins.file_write("fritzbox/wlan", "1", 1), 1);
+	for (int i = 0; i < 100 && !box.wlan[1]; i++) {
+		wait_file("fritzbox/wlan");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_TRUE(box.wlan[1]);
+	EXPECT_TRUE(box.wlan[2]);
+
+	// all of them online, watched or not
+	EXPECT_EQ(read_file("fritzbox/devices/list"),
+		"198.51.100.5 AA:BB:CC:00:00:03 NAS box\n"
+		"198.51.100.20 AA:BB:CC:00:00:01 laptop\n");
+	EXPECT_EQ(read_file("fritzbox/devices/gone/ip"), "");
+
+	// the second poll: rates from the difference, 1 MB in about 3 s
+	std::string rate;
+	for (int i = 0; i < 100 && rate.empty(); i++)
+		rate = wait_file("fritzbox/rx_rate");
+	ASSERT_FALSE(rate.empty());
+	EXPECT_EQ(box.addon_calls, 2);
+	double r = std::stod(rate);
+	EXPECT_GT(r, 8000.0 / 4);
+	EXPECT_LT(r, 8000.0 / 2);
+	// two polls in the 15 minutes: the same
+	EXPECT_EQ(read_file("fritzbox/rx_avg15"), rate);
+	EXPECT_EQ(read_file("fritzbox/rx_bytes"), "9002000000\n");
+
+	// any action, written as JSON
+	std::string call = R"({"service": "urn:dslforum-org:service:WANCommonInterfaceConfig:1",
+		"action": "GetTotalPacketsReceived", "params": {}})";
+	EXPECT_EQ(plugins.file_write("fritzbox/call", call.c_str(), call.size()), (int)call.size());
+	std::string ans;
+	for (int i = 0; i < 100; i++) {
+		ans = wait_file("fritzbox/call");
+		if (ans.find("pending") == std::string::npos)
+			break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	json a = json::parse(ans, nullptr, false);
+	EXPECT_EQ(a["status"], 200) << ans;
+	EXPECT_EQ(a["NewTotalPacketsReceived"], "1234567") << ans;
+	{
+		std::string body;
+		for (int i = 0; i < 10 && body.find("GetTotalPacketsReceived") == std::string::npos; i++)
+			body = box.last_soap;
+		EXPECT_NE(body.find("<u:GetTotalPacketsReceived xmlns:u=\"urn:dslforum-org:service:WANCommonInterfaceConfig:1\">"),
+			std::string::npos) << body;
+	}
+
+	// an unknown action: the box's fault
+	call = R"({"service": "urn:dslforum-org:service:Hosts:1", "action": "Nope", "params": {"NewX": "<&>"}})";
+	EXPECT_EQ(plugins.file_write("fritzbox/call", call.c_str(), call.size()), (int)call.size());
+	for (int i = 0; i < 100; i++) {
+		ans = wait_file("fritzbox/call");
+		if (ans.find("pending") == std::string::npos)
+			break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_NE(ans.find("\"status\":0"), std::string::npos) << ans;
+	EXPECT_NE(ans.find("Invalid Action"), std::string::npos) << ans;
+	EXPECT_NE(box.last_soap.find("<NewX>&lt;&amp;&gt;</NewX>"), std::string::npos) << box.last_soap;
+	// no JSON, or an action that is no name
+	for (std::string bad : { std::string("nope"), std::string(R"({"service": "x", "action": "a b"})") })
+		EXPECT_LT(plugins.file_write("fritzbox/call", bad.c_str(), bad.size()), 0) << bad;
+
+	std::string st = read_file("status/fritzbox");
+	EXPECT_NE(st.find("rx_bytes 9002000000\n"), std::string::npos) << st;
+	EXPECT_NE(st.find("device 198.51.100.20 present box "), std::string::npos) << st;
+	EXPECT_NE(st.find("device gone away\n"), std::string::npos) << st;
+	EXPECT_NE(st.find("polled "), std::string::npos) << st;
+
+	// the list changed while running: files from the next poll on
+	EXPECT_EQ(plugins.option_set("jsengine", { "fritzbox", "options", "devices" },
+		R"(["laptop"])"), 0);
+	std::string laptop;
+	for (int i = 0; i < 100 && laptop.empty(); i++) {
+		laptop = wait_file("fritzbox/devices/laptop/ip");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(laptop, "198.51.100.20\n");
+	EXPECT_EQ(read_file("fritzbox/devices/laptop/active"), "1\n");
+	char b1[8];
+	EXPECT_LT(plugins.file_read("fritzbox/devices/phone-anna/active", b1, sizeof(b1)), 0);
+	// kept as text by an older daemon: taken as well
+	EXPECT_EQ(plugins.option_set("jsengine", { "fritzbox", "options", "devices" },
+		"phone-anna"), 0);
+	EXPECT_EQ(plugins.options_of("jsengine")["fritzbox"]["options"]["devices"], "phone-anna");
+	// the text becomes a list again, written as JSON
+	EXPECT_EQ(plugins.option_set("jsengine", { "fritzbox", "options", "devices" },
+		"[\"laptop\", \"phone-anna\"]\n"), 0);
+	EXPECT_EQ(plugins.options_of("jsengine")["fritzbox"]["options"]["devices"],
+		json::array({ "laptop", "phone-anna" }));
+	EXPECT_EQ(plugins.option_set("jsengine", { "fritzbox", "options", "devices" },
+		"\"laptop phone-anna\""), 0);
+	std::string anna;
+	for (int i = 0; i < 100 && anna.empty(); i++) {
+		anna = wait_file("fritzbox/devices/phone-anna/ip");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(anna, "198.51.100.30\n");
+	EXPECT_EQ(read_file("fritzbox/devices/laptop/active"), "1\n");
+	plugins.cleanup();
+}
+
+// the UPnP status switched off on the box: the TR-064 counters of 32 bits
+TEST_F(PluginsTest, FritzboxScriptNoIgd)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "no jsengine";
+	FakeBox box;
+	box.igd = false;
+	ASSERT_TRUE(box.start());
+
+	std::string script = (std::filesystem::current_path() / "plugin/fritzbox.js").string();
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ {
+		{ "path", script },
+		{ "options", { { "url", "http://127.0.0.1:" + std::to_string(FakeBox::PORT) },
+			{ "user", "in10d" }, { "password", "secret" }, { "interval", 0.05 } } } } }) } } } });
+	plugins.action(ACT_INITIALIZED);
+
+	std::string rx = wait_file("fritzbox/rx_bytes");
+	if (rx.empty()) {
+		std::string st = read_file("status/fritzbox");
+		plugins.cleanup();
+		if (st.find("http not available") != std::string::npos)
+			GTEST_SKIP() << "jsengine built without libcurl";
+		FAIL() << st;
+	}
+	EXPECT_EQ(rx, "4294500000\n");
+	EXPECT_EQ(read_file("fritzbox/tx_bytes"), "700\n");
+	// the next one has wrapped: still 1 MB more
+	std::string rate;
+	for (int i = 0; i < 100 && rate.empty(); i++)
+		rate = wait_file("fritzbox/rx_rate");
+	ASSERT_FALSE(rate.empty());
+	EXPECT_EQ(read_file("fritzbox/rx_bytes"), "532704\n");
+	double r = std::stod(rate);
+	EXPECT_GT(r, 8000.0 / 4);
+	EXPECT_LT(r, 8000.0 / 2);
+	EXPECT_EQ(read_file("fritzbox/tx_rate"), "0\n");
+	// no devices to watch: the list of all is still there
+	EXPECT_NE(read_file("fritzbox/devices/list").find(" laptop\n"), std::string::npos);
+	EXPECT_EQ(read_file("status/fritzbox").find("error"), std::string::npos);
+	plugins.cleanup();
+}
+
+// ow.probe(): 127.0.0.1 is there (an ICMP echo, or port 1 refuses),
+// 192.0.2.1 (TEST-NET) is not
+TEST_F(PluginsTest, JsEngineProbe)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "no jsengine";
+	write_js(R"JS(
+		var got = "";
+		ow.file_add("js/got", 128);
+		function onRead(path) { return got; }
+		function onAction(code) {
+			if (code != 3)
+				return 0;
+			ow.probe("127.0.0.1", [1], function(alive, how) {
+				got += "lo:" + alive + ":" + (how == "icmp" || how == "tcp") + ";";
+				ow.probe("192.0.2.1", [62078], function(alive, how) {
+					got += "far:" + alive + ":" + how + ";";
+				});
+			});
+			try { ow.probe("fritz.box", null, function() {}); }
+			catch (e) { got += "name;"; }
+			try { ow.probe("127.0.0.1", [70000], function() {}); }
+			catch (e) { got += "port;"; }
+			return 1;
+		}
+	)JS");
+	plugins.load(json{ { "jsengine", { { "script", js_path() } } } });
+	plugins.action(ACT_READY);
+	std::string got;
+	for (int i = 0; i < 100 && std::count(got.begin(), got.end(), ';') < 4; i++) {
+		got = wait_file("js/got");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(got, "name;port;lo:1:true;far:0:;");
+	plugins.cleanup();
+}
+
+// presence: probes for what the box does not list, and the hold time
+TEST_F(PluginsTest, FritzboxPresence)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "no jsengine";
+	FakeBox box;
+	ASSERT_TRUE(box.start());
+
+	std::string script = (std::filesystem::current_path() / "plugin/fritzbox.js").string();
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ {
+		{ "path", script },
+		{ "options", { { "url", "http://127.0.0.1:" + std::to_string(FakeBox::PORT) },
+			{ "user", "in10d" }, { "password", "secret" },
+			{ "interval", 0.05 }, { "hold", 0.1 },
+			{ "probe_interval", 1 }, { "probe_ports", { 1 } },
+			{ "devices", { "laptop", "127.0.0.1" } },
+			// 192.0.2.1 is watched for bob without being in devices
+			// "LAPTOP" is "laptop" of devices: the box does not care
+			{ "users", { { "anna", { "LAPTOP" } }, { "bob", { "192.0.2.1" } } } } } } } }) } } } });
+	plugins.action(ACT_INITIALIZED);
+
+	std::string rx = wait_file("fritzbox/rx_bytes");
+	if (rx.empty()) {
+		std::string st = read_file("status/fritzbox");
+		plugins.cleanup();
+		if (st.find("http not available") != std::string::npos)
+			GTEST_SKIP() << "jsengine built without libcurl";
+		FAIL() << st;
+	}
+	// not on the box: found by a probe
+	std::string lo;
+	for (int i = 0; i < 100 && lo != "1\n"; i++) {
+		lo = wait_file("fritzbox/devices/127.0.0.1/active");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(lo, "1\n");
+	std::string via = read_file("fritzbox/devices/127.0.0.1/via");
+	EXPECT_TRUE(via == "icmp\n" || via == "tcp\n") << via;
+	EXPECT_EQ(read_file("fritzbox/devices/127.0.0.1/ip"), "127.0.0.1\n");
+	EXPECT_NE(read_file("fritzbox/devices/list").find("127.0.0.1 - 127.0.0.1\n"), std::string::npos)
+		<< read_file("fritzbox/devices/list");
+	// nowhere
+	EXPECT_EQ(read_file("fritzbox/devices/192.0.2.1/active"), "0\n");
+	EXPECT_EQ(read_file("fritzbox/devices/192.0.2.1/seen"), "");
+	// on the box
+	EXPECT_EQ(read_file("fritzbox/devices/laptop/active"), "1\n");
+	EXPECT_EQ(read_file("fritzbox/devices/laptop/via"), "box\n");
+	std::string pr = read_file("fritzbox/devices/present");
+	EXPECT_NE(pr.find("laptop box "), std::string::npos) << pr;
+	EXPECT_NE(pr.find("127.0.0.1 "), std::string::npos) << pr;
+	EXPECT_EQ(pr.find("192.0.2.1"), std::string::npos) << pr;
+	// the users, and anyone at home
+	std::string home;
+	for (int i = 0; i < 100 && home != "1\n"; i++) {
+		home = wait_file("fritzbox/home");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(home, "1\n");
+	EXPECT_EQ(read_file("fritzbox/users/anna/present"), "1\n");
+	EXPECT_EQ(read_file("fritzbox/users/bob/present"), "0\n");
+	EXPECT_EQ(read_file("fritzbox/users/anna/since").size(), 6u);
+	EXPECT_EQ(read_file("fritzbox/users/home"), "anna\n");
+	// one device, not two
+	char b2[8];
+	EXPECT_LT(plugins.file_read("fritzbox/devices/LAPTOP/active", b2, sizeof(b2)), 0);
+	EXPECT_EQ(std::count(pr.begin(), pr.end(), '\n'), 2) << pr;
+	// the cards for the web page
+	{
+		char buf[16384];
+		int n = plugins.file_read("web/fritzbox", buf, sizeof(buf));
+		ASSERT_GT(n, 0);
+		json cards = json::parse(std::string(buf, (size_t)n), nullptr, false);
+		ASSERT_TRUE(cards.is_array()) << std::string(buf, (size_t)n);
+		ASSERT_EQ(cards.size(), 3u);
+		EXPECT_EQ(cards[0]["title"], "Network");
+		EXPECT_EQ(cards[0]["rows"][0]["label"], "WLAN");
+		EXPECT_EQ(cards[0]["rows"][0]["switch"], "fritzbox/wlan");
+		EXPECT_EQ(cards[1]["title"], "People");
+		EXPECT_EQ(cards[1]["rows"][0]["label"], "anna");
+		EXPECT_EQ(cards[1]["rows"][0]["on"], true);
+		EXPECT_EQ(cards[2]["title"], "Devices");
+		EXPECT_EQ(cards[2]["rows"].size(), 3u);
+	}
+
+	// the laptop drops off the box (and its address 198.51.100.20 does
+	// not answer here): present for the hold time, 6 s, then away
+	box.laptop_on = false;
+	std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+	EXPECT_EQ(wait_file("fritzbox/devices/laptop/active"), "1\n");
+	std::string away;
+	int waited = 0;
+	for (; waited < 300 && away != "0\n"; waited++) {
+		away = wait_file("fritzbox/devices/laptop/active");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(away, "0\n");
+	EXPECT_EQ(read_file("fritzbox/devices/present").find("laptop"), std::string::npos);
+	// anna gone, nobody else: the house is empty (127.0.0.1 has no user)
+	for (int i = 0; i < 40 && read_file("fritzbox/home") != "0\n"; i++)
+		wait_file("fritzbox/home");
+	EXPECT_EQ(read_file("fritzbox/home"), "0\n");
+	EXPECT_EQ(read_file("fritzbox/users/anna/present"), "0\n");
+	EXPECT_EQ(read_file("fritzbox/users/home"), "");
+	// back on the box: present at the next poll
+	box.laptop_on = true;
+	std::string back;
+	for (int i = 0; i < 200 && back != "1\n"; i++) {
+		back = wait_file("fritzbox/devices/laptop/active");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(back, "1\n");
+	for (int i = 0; i < 40 && read_file("fritzbox/home") != "1\n"; i++)
+		wait_file("fritzbox/home");
+	EXPECT_EQ(read_file("fritzbox/home"), "1\n");
+	EXPECT_NE(read_file("status/fritzbox").find("user anna home since "), std::string::npos)
+		<< read_file("status/fritzbox");
+	plugins.cleanup();
+}
+
+// polls the plugins until f() holds, at most ms
+static bool wait_until(const std::function<bool()>& f, int ms)
+{
+	for (int i = 0; i < ms / 50; i++) {
+		plugins.action(ACT_PERIODIC_SECOND);
+		if (f())
+			return true;
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	return f();
+}
+
+// the WLAN by itself: off with nobody at home, on again with a motion,
+// off in a quiet night, and the hold time standing still meanwhile
+TEST_F(PluginsTest, FritzboxWlanAuto)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "no jsengine";
+	// a motion detector on PIO 5
+	ow.update_device(1, "29.0701F8FE6677F4");
+	ow.update_data();
+	auto* dev = (ds2408*)ow.find(0x290701F8FE6677F4);
+	ASSERT_NE(dev, nullptr);
+	std::string role = "pin.5/role";
+	ASSERT_EQ(dev->fs_write(role, "motion", 6), 6);
+
+	FakeBox box;
+	ASSERT_TRUE(box.start());
+	std::string script = (std::filesystem::current_path() / "plugin/fritzbox.js").string();
+	// 0.05 min = 3 s for hold, away and quiet; no night yet
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ {
+		{ "path", script },
+		{ "options", { { "url", "http://127.0.0.1:" + std::to_string(FakeBox::PORT) },
+			{ "user", "in10d" }, { "password", "secret" },
+			{ "interval", 0.05 }, { "hold", 0.05 }, { "probe_interval", 0 },
+			{ "wlan_off_away", 0.05 }, { "wlan_quiet", 0.05 }, { "wlan_off_night", 0 },
+			// the whole day, bar a minute
+			{ "night", "00:00-23:59" },
+			{ "users", { { "anna", { "laptop" } } } } } } } }) } } } });
+	plugins.action(ACT_INITIALIZED);
+	if (wait_file("fritzbox/rx_bytes").empty()) {
+		std::string st = read_file("status/fritzbox");
+		plugins.cleanup();
+		dev->fs_write(role, "", 0);
+		if (st.find("http not available") != std::string::npos)
+			GTEST_SKIP() << "jsengine built without libcurl";
+		FAIL() << st;
+	}
+	ASSERT_TRUE(wait_until([] { return read_file("fritzbox/home") == "1\n"; }, 5000));
+	EXPECT_TRUE(box.wlan[1]);
+
+	// the WLAN went off on the box between two polls (its own timer),
+	// then the owSlave switches a light by itself (no event for it, only
+	// its state): the box is asked, the WLAN on again
+	std::string role2 = "pin.2/role";
+	uint8_t cfg2 = dev->cfg[CFG_PIN_ID + 2];
+	dev->cfg[CFG_PIN_ID + 2] = CFG_OUT_LOW;
+	ASSERT_EQ(dev->fs_write(role2, "light", 5), 5);
+	wait_until([] { return false; }, 300);
+	box.wlan[1] = false;
+	box.wlan[2] = false;
+	{
+		auto lk = dev->lock();
+		dev->data[PIO_OUT] ^= 1 << 2;
+	}
+	EXPECT_TRUE(wait_until([&] { return box.wlan[1] && box.wlan[2]; }, 5000))
+		<< read_file("status/fritzbox");
+	EXPECT_NE(read_file("status/fritzbox").find("activity light "), std::string::npos);
+
+	// anna leaves: away after the hold time, the WLAN off 3 s later
+	box.laptop_on = false;
+	EXPECT_TRUE(wait_until([] { return read_file("fritzbox/home") == "0\n"; }, 10000));
+	EXPECT_TRUE(wait_until([&] { return !box.wlan[1] && !box.wlan[2]; }, 10000))
+		<< read_file("status/fritzbox");
+	EXPECT_TRUE(box.wlan[3]);   // the guests' stays
+	EXPECT_TRUE(wait_until([] { return read_file("fritzbox/wlan") == "0\n"; }, 3000));
+
+	// something moves: the WLAN on, someone is at home
+	json alarm = { { "bus", 1 }, { "rom", "29.0701F8FE6677F4" }, { "latch", 1 << 5 }, { "sensed", 1 << 5 } };
+	plugins.action(ACT_ALARM_AFTER, 1, &alarm);
+	EXPECT_TRUE(wait_until([&] { return box.wlan[1] && box.wlan[2]; }, 5000));
+	EXPECT_TRUE(wait_until([] { return read_file("fritzbox/home") == "1\n"; }, 3000));
+	EXPECT_NE(read_file("status/fritzbox").find("activity motion "), std::string::npos)
+		<< read_file("status/fritzbox");
+	// another pin of it, or another device: nothing
+	json other = { { "bus", 1 }, { "rom", "29.0701F8FE6677F4" }, { "latch", 1 << 4 } };
+	plugins.action(ACT_ALARM_AFTER, 1, &other);
+
+	// a quiet night: anna is home, the traffic (about 2700 kbit/s) below
+	// the limit, nothing moved for 3 s
+	box.laptop_on = true;
+	ASSERT_TRUE(wait_until([] { return read_file("fritzbox/users/anna/present") == "1\n"; }, 5000));
+	EXPECT_EQ(plugins.option_set("jsengine", { "fritzbox", "options", "wlan_off_night" }, "100000"), 0);
+	EXPECT_TRUE(wait_until([&] { return !box.wlan[1]; }, 10000)) << read_file("status/fritzbox");
+	// the phone left with the WLAN: anna stays at home past the hold time
+	box.laptop_on = false;
+	wait_until([] { return false; }, 4000);
+	EXPECT_EQ(read_file("fritzbox/users/anna/present"), "1\n") << read_file("status/fritzbox");
+	EXPECT_EQ(read_file("fritzbox/home"), "1\n");
+
+	// a light on: the WLAN back; the time off not counted, anna goes
+	// only a hold time later
+	EXPECT_EQ(plugins.option_set("jsengine", { "fritzbox", "options", "wlan_off_night" }, "0"), 0);
+	json light = { { "bus", 1 }, { "rom", "29.0701F8FE6677F4" }, { "pio", 1 },
+		{ "changed", json::array({ { { "pin", 1 }, { "on", true }, { "role", "light" } } }) } };
+	plugins.action(ACT_DEV_CHANGE, 1, &light);
+	EXPECT_TRUE(wait_until([&] { return box.wlan[1] && box.wlan[2]; }, 5000));
+	EXPECT_EQ(read_file("fritzbox/users/anna/present"), "1\n");
+	EXPECT_TRUE(wait_until([] { return read_file("fritzbox/users/anna/present") == "0\n"; }, 10000));
+
+	plugins.cleanup();
+	dev->fs_write(role, "", 0);
+	dev->fs_write(role2, "", 0);
+	dev->cfg[CFG_PIN_ID + 2] = cfg2;
+}
+
+// cards of other plugins on the page: web/ files, and their switches
+TEST_F(PluginsTest, WebPanels)
+{
+	if (!jsengine_available() || !web_available())
+		GTEST_SKIP() << "no jsengine or web plugin";
+	write_js(R"JS(
+		var sw = false, wrote = "";
+		function onRead(path) {
+			if (path == "web/test")
+				return JSON.stringify([
+					{ title: "Second", order: 2, rows: [ { label: "x", value: 5 } ] },
+					{ title: "First", order: 1, rows: [
+						{ label: "Pump", on: sw, switch: "js/sw" },
+						{ label: "Mode", value: "eco", on: true } ] },
+					{ rows: [ { label: "no title" } ] } ]);
+			if (path == "web/broken")
+				return "{ nope";
+			if (path == "js/wrote")
+				return wrote;
+			return "";
+		}
+		function onWrite(path, data) {
+			if (path != "js/sw")
+				return false;
+			sw = data.trim() == "1";
+			wrote += data + ";";
+			return true;
+		}
+		function onAction(code) {
+			if (code == 2) {
+				ow.file_add("web/test", 4096);
+				ow.file_add("web/broken", 64);
+				ow.file_add("js/sw", 8);
+				ow.file_add("js/other", 8);
+				ow.file_add("js/wrote", 64);
+			}
+			return 0;
+		}
+	)JS");
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" } } } });
+	plugins.load(json{ { "jsengine", { { "script", js_path() } } } });
+	plugins.action(ACT_INITIALIZED);
+	plugins.action(ACT_READY);
+
+	auto [st, body] = http("GET", "/api/state");
+	ASSERT_EQ(st, 200);
+	json p = json::parse(body)["panels"];
+	ASSERT_EQ(p.size(), 2u) << body;
+	EXPECT_EQ(p[0]["title"], "First");
+	EXPECT_EQ(p[1]["title"], "Second");
+	EXPECT_EQ(p[1]["rows"][0]["value"], "5");
+	EXPECT_EQ(p[0]["rows"][0]["switch"], "js/sw");
+	EXPECT_EQ(p[0]["rows"][0]["on"], false);
+	EXPECT_EQ(p[0]["rows"][1]["value"], "eco");
+
+	// a switch of a card: written on the next second
+	EXPECT_EQ(http("POST", "/api/file", R"({"path": "js/sw", "value": true})").first, 200);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("js/wrote"), "1;");
+	std::tie(st, body) = http("GET", "/api/state");
+	EXPECT_EQ(json::parse(body)["panels"][0]["rows"][0]["on"], true) << body;
+
+	// a file no card has, a bad request
+	EXPECT_EQ(http("POST", "/api/file", R"({"path": "js/other", "value": true})").first, 403);
+	EXPECT_EQ(http("POST", "/api/file", R"({"path": "js/sw"})").first, 400);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("js/wrote"), "1;");
+	plugins.cleanup();
+}
+
+// ow.file_read(): a file of another script, nested in a callback, not one
+// of its own; ow.config_set(): a setting kept in the config
+TEST_F(PluginsTest, JsEngineFileReadConfigSet)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "no jsengine";
+	std::string dir = (std::filesystem::current_path() / "js_fr").string();
+	std::filesystem::create_directories(dir);
+	std::string a = dir + "/a.js", b = dir + "/b.js";
+	write_js(R"JS(
+		var v = "x";
+		ow.file_add("js/a", 8);
+		function onRead(path) { return v; }
+		function onWrite(path, data) { v = data; return true; }
+	)JS", a);
+	write_js(R"JS(
+		var got = "", own = "";
+		ow.file_add("js/b", 64);
+		function onRead(path) { return got + ";" + own; }
+		function onAction(code) {
+			if (code != 4)
+				return 0;
+			got = ow.file_read("js/a");
+			own = String(ow.file_read("js/b"));
+			ow.config_set("seen", { v: got, n: 2 });
+			ow.config_set("gone");
+			return 0;
+		}
+	)JS", b);
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ a,
+		{ { "path", b }, { "options", { { "gone", 1 } } } } }) } } } });
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("js/b"), "x;null");
+	EXPECT_EQ(plugins.file_write("js/a", "y", 1), 1);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("js/b"), "y;null");
+	json o = plugins.options_of("jsengine")["b"]["options"];
+	EXPECT_EQ(o, json({ { "seen", { { "v", "y" }, { "n", 2 } } } })) << o.dump();
+	plugins.cleanup();
+	std::filesystem::remove_all(dir);
+}
+
+// the owSlave switched an output itself (its own button or timer): the
+// register read tells it like a switch of ours, as ACT_DEV_CHANGE
+TEST_F(PluginsTest, Ds2408DeviceSwitched)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "built without quickjs";
+	auto answer = [](uint8_t ls, uint8_t out, uint8_t latch) {
+		const uint8_t cmd[3] = { 0xF0, 0x88, 0x00 };
+		std::array<uint8_t, 10> a = { ls, out, latch, 0xff, 0x00, 0x00, 0xff, 0xff, 0, 0 };
+		uint16_t crc = ~DS2482::crc16(a.data(), 8, DS2482::crc16(cmd, 3, 0));
+		a[8] = crc & 0xff;
+		a[9] = crc >> 8;
+		return a;
+	};
+	ow.init();
+	ow.update_device(1, "29.0701F8FE6677F4");
+	ow.update_data();
+	ow.begin();
+	auto* dev = (ds2408*)ow.find(0x290701F8FE6677F4);
+	ASSERT_NE(dev, nullptr);
+	uint8_t cfg1 = dev->cfg[CFG_PIN_ID + 1];
+	dev->cfg[CFG_PIN_ID + 1] = CFG_OUT_LOW;
+	dev->data[PIO_OUT] = 0xff;
+	write_js(R"JS(
+		var got = [];
+		ow.file_add("js/got", 256);
+		function onRead(p) { return JSON.stringify(got); }
+		function onAction(code, val, data) {
+			if (code == 8 && data && data.changed)
+				for (const c of data.changed)
+					got.push(c.pin + "=" + (c.on ? 1 : 0));
+			return 0;
+		}
+	)JS");
+	plugins.load(json{ { "jsengine", { { "script", js_path() } } } });
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::NONE);
+
+	// ours: pin 1 on (active low)
+	EXPECT_EQ(dev->pio_set(0xFD), 0xAA);
+	EXPECT_EQ(read_file("js/got"), R"(["1=1"])");
+	// the device's: off, seen with the next register read
+	dev->sim_reads = { answer(0xFF, 0xFF, 0x00) };
+	dev->reg_read(true);
+	EXPECT_EQ(read_file("js/got"), R"(["1=1","1=0"])");
+	// nothing changed: nothing told
+	dev->reg_read(true);
+	EXPECT_EQ(read_file("js/got"), R"(["1=1","1=0"])");
+	// only an input's bit: nothing either
+	dev->sim_reads = { answer(0xFF, 0x7F, 0x00) };
+	dev->reg_read(true);
+	EXPECT_EQ(read_file("js/got"), R"(["1=1","1=0"])");
+
+	logger.set_level(lvl);
+	plugins.cleanup();
+	dev->cfg[CFG_PIN_ID + 1] = cfg1;
+}

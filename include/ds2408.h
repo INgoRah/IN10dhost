@@ -61,6 +61,9 @@ class ds2408 : public OwDev, public IDS2408 {
 		bool vis_extport(int idx) const;
 		int r_extport(char* buf, size_t size, bool uncached, int idx);
 		int w_extport(const char* buf, size_t size, int idx);
+		// outputs in diff changed (by us, or by_device itself): event
+		// lines and ACT_DEV_CHANGE, see pio_set() and reg_read()
+		void out_changed(uint8_t diff, bool by_device);
 		int r_level(char* buf, size_t size, bool uncached, int idx);
 		int w_level(const char* buf, size_t size, int idx);
 		// PIO.* only lists the pins currently configured as an output,
@@ -136,6 +139,8 @@ class ds2408 : public OwDev, public IDS2408 {
 		std::vector<std::array<uint8_t, 10>> sim_reads;
 		FRIEND_TEST(FsTest, Ds2408Watchdog);
 		FRIEND_TEST(PluginsTest, WebState);
+		FRIEND_TEST(PluginsTest, FritzboxWlanAuto);
+		FRIEND_TEST(PluginsTest, Ds2408DeviceSwitched);
 		FRIEND_TEST(FsTest, StaleDevice);
 		FRIEND_TEST(FsTest, Ds2408PowerOn);
 		FRIEND_TEST(PluginsTest, JsEngineDs2408Calls);

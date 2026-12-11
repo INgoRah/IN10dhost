@@ -68,6 +68,8 @@ private:
     LogLevel _level = LogLevel::INFO;
     STATIC std::string levelToString(LogLevel level);
 	mutable std::mutex recent_mtx;
+	// one line at a time: threads (FUSE, poll, plugins) log at once
+	std::mutex out_mtx;
 #ifdef TESTING
 	// the labels are only written to a terminal, which a test run's
 	// output need not be

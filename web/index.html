@@ -27,6 +27,13 @@ header h1 { font-size: 1.1rem; margin: 0; }
 nav { display: flex; flex: 1; justify-content: center; gap: .25rem; }
 nav button.tab { border: 0; background: none; color: var(--muted); padding: .4rem .7rem; border-radius: .5rem; }
 nav button.tab[aria-selected="true"] { background: var(--bg); color: var(--fg); font-weight: 600; }
+header button { white-space: nowrap; }
+@media (max-width: 420px) {
+	header { gap: .4rem; }
+	nav { gap: 0; }
+	nav button.tab { padding: .4rem .45rem; }
+	header #alloff { padding: .4rem .55rem; }
+}
 #conn { width: .6rem; height: .6rem; border-radius: 50%; background: var(--muted); }
 #conn.live { background: var(--ok); }
 header button { font: inherit; padding: .4rem .8rem; border-radius: .5rem; border: 1px solid var(--line);
@@ -43,6 +50,8 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 .row { display: flex; align-items: center; gap: .6rem; padding: .45rem 0; border-top: 1px solid var(--line); }
 .row .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .v { color: var(--muted); font-variant-numeric: tabular-nums; }
+.panel .row .n { flex: 1 1 auto; min-width: 40%; }
+.panel .row .v { flex: 0 1 auto; text-align: right; overflow-wrap: anywhere; }
 .ic { width: 1.4rem; text-align: center; opacity: .35; }
 .on .ic { opacity: 1; }
 .sw { position: relative; width: 3rem; height: 1.7rem; border-radius: 1rem; border: 0; padding: 0;
@@ -80,18 +89,22 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 	<nav role="tablist">
 		<button class="tab" role="tab" data-tab="home" type="button">Home</button>
 		<button class="tab" role="tab" data-tab="rooms" type="button">Rooms</button>
+		<button class="tab" role="tab" data-tab="devices" type="button" id="devtab" hidden>Devices</button>
 	</nav>
 	<button id="alloff" type="button" title="All lights off">All off</button>
 </header>
 <div id="err"></div>
 <main id="home" role="tabpanel"><p class="empty">Loading…</p></main>
 <main id="rooms" role="tabpanel" hidden></main>
+<main id="devices" role="tabpanel" hidden></main>
 <script>
 "use strict";
 const ICON = { light: "💡", heating: "🔥", socket: "🔌", fan: "🌀", blind: "🪟",
 	motion: "🏃", contact: "🚪", button: "🔘" };
 const $rooms = document.getElementById("rooms");
 const $home = document.getElementById("home");
+const $devices = document.getElementById("devices");
+const $devtab = document.getElementById("devtab");
 const $conn = document.getElementById("conn");
 const $err = document.getElementById("err");
 
@@ -297,6 +310,34 @@ function weatherCard(w) {
 	return card;
 }
 
+// a card of a plugin (web/ files, see web.cpp): rows with a value, a
+// dot for on/off, or a switch that writes its file
+function panelCard(p) {
+	const card = el("section", "room panel");
+	card.append(el("h2", null, p.title));
+	for (const r of p.rows) {
+		const row = el("div", "row" + (r.on ? " on" : ""));
+		row.append(el("span", "n", r.label));
+		if (r.value !== undefined) row.append(el("span", "v", r.value));
+		if (r.switch) {
+			const sw = el("button", "sw");
+			sw.type = "button";
+			sw.setAttribute("role", "switch");
+			sw.setAttribute("aria-checked", !!r.on);
+			sw.setAttribute("aria-label", r.label);
+			sw.onclick = () => {
+				sw.disabled = true;
+				row.classList.toggle("on");
+				post("/api/file", { path: r.switch, value: !r.on });
+			};
+			row.append(sw);
+		} else if (r.on !== undefined)
+			row.append(el("span", "dot"));
+		card.append(row);
+	}
+	return card;
+}
+
 // while a slider is moved, updates wait: a new card would take it away
 let dragging = false;
 let pending = null;
@@ -310,6 +351,11 @@ function render(state) {
 	if (state.weather) $home.append(weatherCard(state.weather));
 	if (state.meters && state.meters.length) $home.append(powerCard(state.meters));
 	$home.append(houseCard(state.rooms));
+	const panels = state.panels || [];
+	$devtab.hidden = !panels.length;
+	$devices.replaceChildren(...panels.map(panelCard));
+	// opened on #devices: the tab is there once the first state is
+	if (location.hash === "#devices") showTab();
 	$rooms.replaceChildren();
 	if (!state.rooms.length) {
 		$rooms.append(el("p", "empty", "No pins with a role and no sensors yet."));
@@ -357,9 +403,12 @@ function connect() {
 // the tab in the address (#rooms), so a reload or a home screen
 // shortcut keeps it
 function showTab() {
-	const tab = location.hash === "#rooms" ? "rooms" : "home";
+	let tab = location.hash.slice(1);
+	if (tab === "devices" && $devtab.hidden) tab = "home";
+	if (tab !== "rooms" && tab !== "devices") tab = "home";
 	$home.hidden = tab !== "home";
 	$rooms.hidden = tab !== "rooms";
+	$devices.hidden = tab !== "devices";
 	for (const b of document.querySelectorAll("nav .tab"))
 		b.setAttribute("aria-selected", b.dataset.tab === tab);
 }

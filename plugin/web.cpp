@@ -16,6 +16,22 @@
  *   POST /api/pin          {"rom": "29.0701F8FE6677F4", "pin": 2, "on": true},
  *                          a PWM output also {"rom", "pin", "level": 0..100}
  *   POST /api/role         {"role": "light", "on": false}
+ *   POST /api/file         {"path": "fritzbox/wlan", "value": false}, the
+ *                          switch of a panel (below), nothing else
+ *
+ * Panels: any plugin or script can put cards on the page (the "Devices"
+ * tab) with a file below web/, e.g. web/fritzbox, that reads as a card
+ * or a list of them:
+ *
+ *   { "title": "Network", "order": 10,
+ *     "rows": [ { "label": "WLAN", "on": true, "switch": "fritzbox/wlan" },
+ *               { "label": "anna", "value": "home since 18:05", "on": true },
+ *               { "label": "Internet", "value": "12.3 Mbit/s" } ] }
+ *
+ * A row has a label, a value (text) and optionally "on": true/false (a
+ * dot, green or grey) and "switch": a file of a plugin, the row is a
+ * switch then and writes "1" or "0" to it. The cards are read every
+ * PANEL_S seconds, and right after a switch.
  *
  * Config (plugins/web in in10d.json), all optional:
  *   port  8080
@@ -52,6 +68,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -87,6 +104,9 @@ constexpr int RECV_TIMEOUT_S = 2;
 constexpr int REFRESH_S = 10;
 // a comment line to the event clients, so proxies keep them open
 constexpr int PING_S = 25;
+// the panels of web/ files: how often they are read, the most of one
+constexpr int PANEL_S = 2;
+constexpr size_t PANEL_MAX = 16384;
 constexpr size_t MAX_EVENT_CLIENTS = 16;
 
 std::string base64(const std::string& in)
@@ -265,6 +285,12 @@ private:
 	std::mutex wx_mtx;
 	json weather;
 	int wx_tick = 0;
+	/* the panels of web/ files, read in action() as well, the files
+	   their switches may write and the writes asked for, done in
+	   action() too */
+	json panels = json::array();
+	std::set<std::string> switches;
+	std::vector<std::pair<std::string, std::string>> writes;
 
 	/* --- the state --- */
 
@@ -330,6 +356,7 @@ private:
 		json state{ { "rooms", out }, { "meters", meters } };
 		std::lock_guard<std::mutex> lk(wx_mtx);
 		state["weather"] = weather;
+		state["panels"] = panels;
 		return state;
 	}
 
@@ -572,6 +599,9 @@ private:
 				out = error(400, "Bad Request");
 			else
 				out = req.path == "/api/pin" ? set_pin(j) : set_role(j);
+		} else if (req.method == "POST" && req.path == "/api/file") {
+			json j = json::parse(req.body, nullptr, false);
+			out = j.is_object() ? set_file(j) : error(400, "Bad Request");
 		} else if (req.method == "GET" && req.path.rfind("/api/", 0) != 0) {
 			out = serve_file(c, req.path);
 		} else {
@@ -1062,6 +1092,113 @@ public:
 		return first.empty() ? json(nullptr) : json{ { "status", first } };
 	}
 
+	/* a panel's switch: only a file one of them has, written in action() */
+	std::string set_file(const json& j)
+	{
+		std::string path;
+		bool on = false;
+
+		if (!get(j, "path", path) || !get(j, "value", on))
+			return error(400, "Bad Request");
+		std::lock_guard<std::mutex> lk(wx_mtx);
+		if (!switches.count(path))
+			return error(403, "Forbidden");
+		if (writes.size() >= 16)
+			return error(503, "Service Unavailable");
+		writes.emplace_back(path, on ? "1" : "0");
+		logger->info(std::format("web: {} {}", path, on ? 1 : 0));
+		return json_reply(json{ { "ok", true } });
+	}
+
+	/* one card of a web/ file, only what the page shows; null when it
+	   has no title */
+	static json panel_of(const json& c, const std::string& src, std::set<std::string>& sw)
+	{
+		std::string title;
+		if (!c.is_object() || !get(c, "title", title) || title.empty())
+			return json(nullptr);
+		json rows = json::array();
+		auto it = c.find("rows");
+		if (it != c.end() && it->is_array())
+			for (const auto& r : *it) {
+				if (!r.is_object())
+					continue;
+				json row = json::object();
+				std::string label, value, path;
+				get(r, "label", label);
+				row["label"] = std::move(label);
+				auto v = r.find("value");
+				if (v != r.end() && v->is_string())
+					row["value"] = *v;
+				else if (v != r.end() && v->is_number())
+					row["value"] = v->dump();
+				auto o = r.find("on");
+				if (o != r.end() && o->is_boolean())
+					row["on"] = *o;
+				if (get(r, "switch", path) && !path.empty()) {
+					sw.insert(path);
+					row["switch"] = std::move(path);
+				}
+				rows.push_back(std::move(row));
+				if (rows.size() >= 64)
+					break;
+			}
+		double order = 100;
+		auto o = c.find("order");
+		if (o != c.end() && o->is_number())
+			order = o->get<double>();
+		return json{ { "id", src + "/" + title }, { "title", title },
+			{ "order", order }, { "rows", rows } };
+	}
+
+	void read_panels()
+	{
+		std::vector<char> buf(PANEL_MAX);
+		json list = json::array();
+		std::set<std::string> sw;
+
+		for (const auto& path : files->file_list("web/")) {
+			int n = files->file_read(path, buf.data(), buf.size());
+			if (n <= 0)
+				continue;
+			json j = json::parse(std::string(buf.data(), (size_t)n), nullptr, false);
+			if (j.is_object())
+				j = json::array({ j });
+			if (!j.is_array())
+				continue;
+			for (const auto& c : j) {
+				json p = panel_of(c, path, sw);
+				if (!p.is_null())
+					list.push_back(std::move(p));
+			}
+		}
+		std::stable_sort(list.begin(), list.end(), [](const json& a, const json& b) {
+			return a["order"].get<double>() < b["order"].get<double>();
+		});
+		std::lock_guard<std::mutex> lk(wx_mtx);
+		switches = std::move(sw);
+		if (list != panels) {
+			panels = std::move(list);
+			dirty = true;
+		}
+	}
+
+	/* the switches asked for since, then the panels anew */
+	bool do_writes()
+	{
+		std::vector<std::pair<std::string, std::string>> todo;
+		{
+			std::lock_guard<std::mutex> lk(wx_mtx);
+			todo.swap(writes);
+		}
+		for (const auto& [path, v] : todo) {
+			int r = files->file_write(path, v.data(), v.size());
+			if (r < 0)
+				logger->warn(std::format("web: {}: {}", path, std::strerror(-r)));
+		}
+		return !todo.empty();
+	}
+
 	void read_weather()
 	{
 		char buf[512];
@@ -1079,12 +1216,20 @@ public:
 	{
 		switch (ev.code) {
 		case ACT_PERIODIC_SECOND:
+			if (!files)
+				return 0;
 			// weather.js changes it a few times a day at most
-			if (wx_tick++ % 600 == 0)
+			if (wx_tick % 600 == 0)
 				read_weather();
+			if (do_writes() || wx_tick % PANEL_S == 0)
+				read_panels();
+			wx_tick++;
 			return 0;
 		case ACT_READY:
-			read_weather();
+			if (files) {
+				read_weather();
+				read_panels();
+			}
 			dirty = true;
 			return 0;
 		case ACT_DEV_CHANGE:

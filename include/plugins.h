@@ -87,8 +87,9 @@ class Plugins : public IPluginFiles {
 		   see Plugin::options_get(); null json if not loaded */
 		json options_of(const string& name);
 		/* A write to a file of that tree. text is what was written: it
-		   stays a string where the setting is one, and is read as JSON
-		   (42, true, [1,2]) otherwise, falling back to a string.
+		   stays a string where the setting is one (unless it is a JSON
+		   list or object), and is read as JSON (42, true, [1,2])
+		   otherwise, falling back to a string.
 		   0 or a negative errno, -ENOENT also when not loaded. */
 		int option_set(const string& name, const std::vector<string>& path,
 			const string& text, bool create = false);
@@ -118,5 +119,6 @@ class Plugins : public IPluginFiles {
 		/* hand a read or write to the plugin that added path; -ENOENT
 		   when none did */
 		int file_read(const string& path, char* buf, size_t size) override;
+		std::vector<string> file_list(const string& prefix) override;
 		int file_write(const string& path, const char* buf, size_t size) override;
 };

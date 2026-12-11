@@ -306,7 +306,14 @@ int Plugins::option_set(const string& name, const std::vector<string>& path,
 			   decides its type */
 			value = json(nullptr);
 		} else if (cur != nullptr && cur->is_string()) {
+			/* a string stays one, but a list or an object written
+			   as JSON is meant as that, not as text */
 			value = t;
+			if (!t.empty() && (t[0] == '[' || t[0] == '{')) {
+				json v = json::parse(t, nullptr, false);
+				if (!v.is_discarded())
+					value = std::move(v);
+			}
 		} else {
 			value = json::parse(t, nullptr, false);
 			if (value.is_discarded())
@@ -638,6 +645,18 @@ std::vector<string> Plugins::file_dir(const string& dir)
 
 /* Both under mtx, like action(): the plugin must not be unloaded while
    it runs, and it is guarded the same against throwing. */
+std::vector<string> Plugins::file_list(const string& prefix)
+{
+	std::vector<string> out;
+	std::lock_guard<std::mutex> lock(files_mtx);
+
+	// a std::map: in order already
+	for (auto it = files.lower_bound(prefix); it != files.end() &&
+	     it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+		out.push_back(it->first);
+	return out;
+}
+
 int Plugins::file_read(const string& path, char* buf, size_t size)
 {
 	std::lock_guard<std::recursive_mutex> lock(mtx);
