@@ -120,6 +120,7 @@
 #include <filesystem>
 #include <map>
 #include <format>
+#include <optional>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -149,6 +150,8 @@
 
 /* how long one script callback may run before it is interrupted */
 #define SCRIPT_TIMEOUT_MS 200
+/* events that came in while a script ran, delivered after it */
+#define MAX_DEFERRED 32
 /* the longest ow.sleep(), well within SCRIPT_TIMEOUT_MS */
 #define SCRIPT_SLEEP_MAX_MS 100
 /* ow.http_get(): the whole request, the largest answer kept, how many
@@ -202,6 +205,15 @@ private:
 	/* a script that drives a PIO from its ACT_DEV_CHANGE handler would
 	   otherwise re-enter through ds2408::pio_set() without end */
 	int depth;
+	/* actions that arrived while a script ran (it switched a PIO, the
+	   device reported the change back at once): they go to the scripts
+	   right after it returned */
+	struct Deferred {
+		int code;
+		int val;
+		std::optional<json> data;
+	};
+	std::deque<Deferred> deferred;
 	/* in ow.file_read()/ow.file_write(): another script's onRead() or
 	   onWrite() may run nested */
 	bool nested_call = false;
@@ -1821,9 +1833,13 @@ public:
 		if (depth > 0) {
 			/* reached from inside a script callback, e.g. the script
 			   drove a PIO and ds2408::pio_set() dispatched
-			   ACT_DEV_CHANGE straight back at us */
-			if (logger)
-				logger->warn(std::format("jsengine: dropping re-entrant action {}", ev.code));
+			   ACT_DEV_CHANGE straight back at us: QuickJS cannot run
+			   another handler now, it gets it when this one is done */
+			if (deferred.size() < MAX_DEFERRED)
+				deferred.push_back({ ev.code, ev.val,
+					ev.data ? std::optional<json>(*ev.data) : std::nullopt });
+			else if (logger)
+				logger->warn(std::format("jsengine: too many events meanwhile, dropping action {}", ev.code));
 			return 0;
 		}
 		enter();
@@ -1834,13 +1850,39 @@ public:
 		if ((ev.code == ACT_INITIALIZED || ev.code == ACT_READY) &&
 				std::find(seen.begin(), seen.end(), ev.code) == seen.end())
 			seen.push_back(ev.code);
+		deliver_deferred();
 
 		return ret;
+	}
+
+	/* the actions that came in while a script ran, once none runs; one
+	   may bring more (a script switching on every change), so only so
+	   many rounds */
+	void deliver_deferred()
+	{
+		if (depth > 0)
+			return;
+		for (int n = 0; !deferred.empty(); n++) {
+			if (n >= MAX_DEFERRED) {
+				if (logger)
+					logger->warn(std::format("jsengine: scripts keep switching on their own changes, "
+						"dropping {} events", deferred.size()));
+				deferred.clear();
+				break;
+			}
+			Deferred d = std::move(deferred.front());
+			deferred.pop_front();
+			ActionEvent e{ d.code, d.val, d.data ? &*d.data : nullptr };
+			for (auto& sc : scripts)
+				script_action(*sc, e);
+		}
 	}
 
 	int fs_read(const string& path, char* buf, size_t size) override
 	{
 		std::lock_guard<std::recursive_mutex> lock(mtx);
+		// what came in meanwhile goes out once all here is done
+		struct Later { JsEngine* e; ~Later() { e->deliver_deferred(); } } later{ this };
 		JSValue res;
 		JSContext* ctx = nullptr;
 		int err = call_file("onRead", path, nullptr, 0, res, ctx);
@@ -1869,6 +1911,8 @@ public:
 	int fs_write(const string& path, const char* buf, size_t size) override
 	{
 		std::lock_guard<std::recursive_mutex> lock(mtx);
+		// what came in meanwhile goes out once all here is done
+		struct Later { JsEngine* e; ~Later() { e->deliver_deferred(); } } later{ this };
 		JSValue res;
 		JSContext* ctx = nullptr;
 		int err = call_file("onWrite", path, buf, size, res, ctx);
