@@ -3,7 +3,7 @@
 #include "interface/ds1820.h"
 #include "fs_table.h"
 #ifdef TESTING
-#include <gtest/gtest_prod.h>
+#include "../test/friends.h"
 #endif
 
 #define DS1820_CFG_SIZE 8
@@ -73,13 +73,7 @@ class ds1820 : public OwDev, public IDS1820 {
 		static const FsEntry<ds1820> table[];
 		static const size_t n_table;
 #ifdef TESTING
-		FRIEND_TEST(DevTest, Ds1820FastPolling);
-		FRIEND_TEST(DevTest, Ds1820Humidity);
-		FRIEND_TEST(PluginsTest, WebState);
-		FRIEND_TEST(DevTest, Ds1820PollConvertThenRead);
-		FRIEND_TEST(DevTest, Ds1820AlarmReadsOnly);
-		FRIEND_TEST(DevTest, Ds1820CrcRetry);
-		FRIEND_TEST(DevTest, Ds1820TempEvent);
+		TEST_FRIENDS_DS1820
 		// GTest: the next that many scratchpad reads get a wrong CRC
 		int sim_crc_fail = 0;
 #endif

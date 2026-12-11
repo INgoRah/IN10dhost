@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include <regex>
 #include <future>
 #include <atomic>
 #include <arpa/inet.h>
@@ -17,6 +18,7 @@
 #include <unistd.h>
 #ifdef WEB_TLS
 #include <openssl/ssl.h>
+#include <openssl/evp.h>
 #endif
 
 #include "main.h"
@@ -2426,14 +2428,19 @@ TEST_F(PluginsTest, JsEngineFileReadConfigSet)
 		function onWrite(path, data) { v = data; return true; }
 	)JS", a);
 	write_js(R"JS(
-		var got = "", own = "";
+		var got = "", own = "", w = "";
 		ow.file_add("js/b", 64);
-		function onRead(path) { return got + ";" + own; }
+		function onRead(path) { return got + ";" + own + ";" + w; }
 		function onAction(code) {
 			if (code != 4)
 				return 0;
 			got = ow.file_read("js/a");
 			own = String(ow.file_read("js/b"));
+			// another script's file runs its onWrite(), the own one
+			// and one nobody has are refused
+			if (got == "y")
+				w = ow.file_write("js/a", "z") + "/" + ow.file_write("js/b", "q")
+					+ "/" + ow.file_write("nope/x", 1);
 			ow.config_set("seen", { v: got, n: 2 });
 			ow.config_set("gone");
 			return 0;
@@ -2442,12 +2449,14 @@ TEST_F(PluginsTest, JsEngineFileReadConfigSet)
 	plugins.load(json{ { "jsengine", { { "scripts", json::array({ a,
 		{ { "path", b }, { "options", { { "gone", 1 } } } } }) } } } });
 	plugins.action(ACT_PERIODIC_SECOND);
-	EXPECT_EQ(read_file("js/b"), "x;null");
+	EXPECT_EQ(read_file("js/b"), "x;null;");
 	EXPECT_EQ(plugins.file_write("js/a", "y", 1), 1);
 	plugins.action(ACT_PERIODIC_SECOND);
-	EXPECT_EQ(read_file("js/b"), "y;null");
+	EXPECT_EQ(read_file("js/b"), "y;null;true/false/false");
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("js/b"), "z;null;true/false/false");
 	json o = plugins.options_of("jsengine")["b"]["options"];
-	EXPECT_EQ(o, json({ { "seen", { { "v", "y" }, { "n", 2 } } } })) << o.dump();
+	EXPECT_EQ(o, json({ { "seen", { { "v", "z" }, { "n", 2 } } } })) << o.dump();
 	plugins.cleanup();
 	std::filesystem::remove_all(dir);
 }
@@ -2508,4 +2517,567 @@ TEST_F(PluginsTest, Ds2408DeviceSwitched)
 	logger.set_level(lvl);
 	plugins.cleanup();
 	dev->cfg[CFG_PIN_ID + 1] = cfg1;
+}
+
+/* --- hue: the lights for Alexa, as a Hue bridge --- */
+
+static constexpr int HUE_PORT = 18093;
+static constexpr int HUE_SSDP_PORT = 18094;
+
+static std::pair<int, std::string> http_at(int port, const std::string& method,
+	const std::string& path, const std::string& body = "")
+{
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in a{};
+	std::string resp;
+	char buf[4096];
+	ssize_t n;
+
+	a.sin_family = AF_INET;
+	a.sin_port = htons(port);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (connect(fd, (sockaddr*)&a, sizeof(a)) != 0) {
+		close(fd);
+		return { -1, "" };
+	}
+	std::string req = std::format("{} {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+		method, path, body.size(), body);
+	send(fd, req.data(), req.size(), MSG_NOSIGNAL);
+	while ((n = recv(fd, buf, sizeof(buf), 0)) > 0)
+		resp.append(buf, (size_t)n);
+	close(fd);
+	int status = -1;
+	std::sscanf(resp.c_str(), "HTTP/1.1 %d", &status);
+	size_t sep = resp.find("\r\n\r\n");
+	return { status, sep == std::string::npos ? "" : resp.substr(sep + 4) };
+}
+
+// what an Echo sends to find a bridge, and the answers within 1 s
+static std::vector<std::string> ssdp_search(const std::string& st)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	sockaddr_in a{};
+	a.sin_family = AF_INET;
+	a.sin_port = htons(HUE_SSDP_PORT);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	timeval tv{ 1, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	std::string msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+		"MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: " + st + "\r\n\r\n";
+	sendto(fd, msg.data(), msg.size(), 0, (sockaddr*)&a, sizeof(a));
+	std::vector<std::string> out;
+	char buf[2048];
+	ssize_t n;
+	while ((n = recv(fd, buf, sizeof(buf), 0)) > 0)
+		out.emplace_back(buf, (size_t)n);
+	close(fd);
+	return out;
+}
+
+TEST_F(PluginsTest, HueBridge)
+{
+	if (!std::filesystem::exists(exec_path() / "libhue.so"))
+		GTEST_SKIP() << "no hue plugin";
+	ow.init();
+	ow.update_device(1, "29.0701F8FE6677F4");
+	ow.update_data();
+	ow.begin();
+	auto* dev = (ds2408*)ow.find(0x290701F8FE6677F4);
+	ASSERT_NE(dev, nullptr);
+	uint8_t cfg2 = dev->cfg[CFG_PIN_ID + 2], cfg3 = dev->cfg[CFG_PIN_ID + 3],
+		cfg4 = dev->cfg[CFG_PIN_ID + 4];
+	// a plain light, a dimmed one, a socket (not a light), and an input
+	dev->cfg[CFG_PIN_ID + 2] = CFG_OUT_LOW;
+	dev->cfg[CFG_PIN_ID + 3] = CFG_OUT_PWM;
+	dev->cfg[CFG_PIN_ID + 4] = CFG_OUT_LOW;
+	dev->data[PIO_OUT] = 0xff;
+	std::string r2 = "pin.2/role", r3 = "pin.3/role", r4 = "pin.4/role", r5 = "pin.5/role";
+	std::string n2 = "pin.2/name";
+	ASSERT_EQ(dev->fs_write(r2, "light", 5), 5);
+	ASSERT_EQ(dev->fs_write(n2, "Big_Hall", 8), 8);
+	ASSERT_EQ(dev->fs_write(r3, "light", 5), 5);
+	ASSERT_EQ(dev->fs_write(r4, "socket", 6), 6);
+	ASSERT_EQ(dev->fs_write(r5, "motion", 6), 6);
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::NONE);
+
+	plugins.load(json{ { "hue", { { "port", HUE_PORT }, { "ssdp_port", HUE_SSDP_PORT },
+		{ "names", { { "29.0701F8FE6677F4/3", "Dimmer" } } } } } });
+
+	// discovery: where the bridge is
+	auto answers = ssdp_search("ssdp:all");
+	ASSERT_EQ(answers.size(), 3u);
+	EXPECT_NE(answers[0].find("LOCATION: http://127.0.0.1:" + std::to_string(HUE_PORT) + "/description.xml"),
+		std::string::npos) << answers[0];
+	EXPECT_NE(answers[0].find("hue-bridgeid: "), std::string::npos);
+	EXPECT_EQ(ssdp_search("urn:schemas-upnp-org:device:basic:1").size(), 1u);
+	EXPECT_TRUE(ssdp_search("urn:dial-multiscreen-org:service:dial:1").empty());
+	auto [st, body] = http_at(HUE_PORT, "GET", "/description.xml");
+	EXPECT_EQ(st, 200);
+	EXPECT_NE(body.find("<modelName>Philips hue bridge 2012</modelName>"), std::string::npos);
+
+	// pairing, the lights
+	std::tie(st, body) = http_at(HUE_PORT, "POST", "/api", R"({"devicetype":"Echo"})");
+	EXPECT_NE(body.find("\"success\""), std::string::npos) << body;
+	std::tie(st, body) = http_at(HUE_PORT, "GET", "/api/in10d/lights");
+	ASSERT_EQ(st, 200);
+	json lights = json::parse(body);
+	ASSERT_EQ(lights.size(), 2u) << body;
+	std::string hall, dimmer;
+	for (const auto& [id, l] : lights.items()) {
+		if (l["name"] == "Big Hall")
+			hall = id;
+		if (l["name"] == "Dimmer")
+			dimmer = id;
+		EXPECT_EQ(l["state"]["on"], false);
+		EXPECT_EQ(l["uniqueid"].get<std::string>().size(), 26u);
+	}
+	ASSERT_FALSE(hall.empty()) << body;
+	ASSERT_FALSE(dimmer.empty()) << body;
+	// the same ids every time
+	EXPECT_EQ(json::parse(http_at(HUE_PORT, "GET", "/api/x/lights").second), lights);
+
+	// "Alexa, Hall an"
+	std::tie(st, body) = http_at(HUE_PORT, "PUT", "/api/in10d/lights/" + hall + "/state", R"({"on":true})");
+	EXPECT_EQ(json::parse(body)[0]["success"]["/lights/" + hall + "/state/on"], true) << body;
+	EXPECT_EQ(dev->data[PIO_OUT] & (1 << 2), 0);
+	EXPECT_EQ(json::parse(http_at(HUE_PORT, "GET", "/api/in10d/lights/" + hall).second)["state"]["on"], true);
+	http_at(HUE_PORT, "PUT", "/api/in10d/lights/" + hall + "/state", R"({"on":false})");
+	EXPECT_NE(dev->data[PIO_OUT] & (1 << 2), 0);
+
+	// "Alexa, Dimmer auf 50 Prozent": bri 127 -> level 50
+	std::tie(st, body) = http_at(HUE_PORT, "PUT", "/api/in10d/lights/" + dimmer + "/state",
+		R"({"on":true,"bri":127})");
+	EXPECT_EQ(json::parse(body).size(), 2u) << body;
+	json d = json::parse(http_at(HUE_PORT, "GET", "/api/in10d/lights/" + dimmer).second);
+	EXPECT_EQ(d["state"]["on"], true) << d.dump();
+	EXPECT_EQ(d["state"]["bri"], 127);
+	// off and on again: the same brightness
+	http_at(HUE_PORT, "PUT", "/api/in10d/lights/" + dimmer + "/state", R"({"on":false})");
+	d = json::parse(http_at(HUE_PORT, "GET", "/api/in10d/lights/" + dimmer).second);
+	EXPECT_EQ(d["state"]["on"], false);
+	http_at(HUE_PORT, "PUT", "/api/in10d/lights/" + dimmer + "/state", R"({"on":true})");
+	d = json::parse(http_at(HUE_PORT, "GET", "/api/in10d/lights/" + dimmer).second);
+	EXPECT_EQ(d["state"]["bri"], 127) << d.dump();
+
+	// unknown light, bad body
+	std::tie(st, body) = http_at(HUE_PORT, "PUT", "/api/in10d/lights/1/state", R"({"on":true})");
+	EXPECT_NE(body.find("\"error\""), std::string::npos);
+	std::tie(st, body) = http_at(HUE_PORT, "PUT", "/api/in10d/lights/" + hall + "/state", "nope");
+	EXPECT_NE(body.find("\"error\""), std::string::npos);
+
+	// sockets too, one pin left out
+	EXPECT_EQ(plugins.option_set("hue", { "roles" }, R"(["light", "socket"])"), 0);
+	EXPECT_EQ(json::parse(http_at(HUE_PORT, "GET", "/api/in10d/lights").second).size(), 3u);
+	EXPECT_EQ(plugins.option_set("hue", { "exclude" }, R"(["29.0701F8FE6677F4/2"])"), 0);
+	EXPECT_EQ(json::parse(http_at(HUE_PORT, "GET", "/api/in10d/lights").second).size(), 2u);
+
+	std::string status = read_file("status/hue");
+	EXPECT_NE(status.find("searches 2"), std::string::npos) << status;
+	EXPECT_NE(status.find("\"Dimmer\""), std::string::npos) << status;
+
+	logger.set_level(lvl);
+	plugins.cleanup();
+	for (auto* r : { &r2, &r3, &r4, &r5, &n2 })
+		dev->fs_write(*r, "", 0);
+	dev->cfg[CFG_PIN_ID + 2] = cfg2;
+	dev->cfg[CFG_PIN_ID + 3] = cfg3;
+	dev->cfg[CFG_PIN_ID + 4] = cfg4;
+}
+
+/* --- alexa: speech over the Alexa web API, against a fake Amazon --- */
+
+namespace {
+class FakeAmazon {
+public:
+	static constexpr int PORT = 18095;
+	std::mutex m;
+	std::string register_body, preview_body, preview_csrf, preview_cookie;
+	std::atomic<int> previews{0}, exchanges{0};
+
+	bool start()
+	{
+		fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		int one = 1;
+		if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0)
+			return false;
+		sockaddr_in a{};
+		a.sin_family = AF_INET;
+		a.sin_port = htons(PORT);
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (::bind(fd, (sockaddr*)&a, sizeof(a)) != 0 || ::listen(fd, 8) != 0)
+			return false;
+		th = std::thread([this] { run(); });
+		return true;
+	}
+	~FakeAmazon()
+	{
+		stop = true;
+		if (fd >= 0)
+			::shutdown(fd, SHUT_RDWR);
+		if (th.joinable())
+			th.join();
+		if (fd >= 0)
+			::close(fd);
+	}
+
+private:
+	int fd = -1;
+	std::atomic<bool> stop{false};
+	std::thread th;
+
+	static std::string header(const std::string& req, const std::string& name)
+	{
+		std::string low = req;
+		std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+		size_t p = low.find("\r\n" + name + ":");
+		if (p == std::string::npos)
+			return "";
+		p += name.size() + 3;
+		std::string v = req.substr(p, req.find("\r\n", p) - p);
+		v.erase(0, v.find_first_not_of(' '));
+		return v;
+	}
+
+	static void reply(int c, int status, const std::string& body, const std::string& extra = "")
+	{
+		std::string r = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Type: application/json\r\n"
+			"Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" + extra +
+			"\r\n" + body;
+		(void)::send(c, r.data(), r.size(), MSG_NOSIGNAL);
+	}
+
+	void run()
+	{
+		while (!stop) {
+			int c = ::accept(fd, nullptr, nullptr);
+			if (c < 0)
+				return;
+			timeval tv{ 2, 0 };
+			setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+			std::string req;
+			char buf[8192];
+			ssize_t n;
+			size_t need = std::string::npos;
+			while ((n = ::recv(c, buf, sizeof(buf), 0)) > 0) {
+				req.append(buf, (size_t)n);
+				size_t he = req.find("\r\n\r\n");
+				if (he != std::string::npos && need == std::string::npos)
+					need = he + 4 + std::strtoul(header(req, "content-length").c_str(), nullptr, 10);
+				if (need != std::string::npos && req.size() >= need)
+					break;
+			}
+			size_t he = req.find("\r\n\r\n");
+			std::string body = he == std::string::npos ? "" : req.substr(he + 4);
+			std::string first = req.substr(0, req.find("\r\n"));
+			std::lock_guard<std::mutex> lk(m);
+			if (first.find("POST /auth/register ") == 0) {
+				register_body = body;
+				reply(c, 200, R"({"response":{"success":{"tokens":{"bearer":{"refresh_token":"Atnr|test","access_token":"Atna|x"}}}}})");
+			} else if (first.find("POST /ap/exchangetoken/cookies ") == 0) {
+				exchanges++;
+				bool good = body.find("source_token=Atnr%7Ctest") != std::string::npos;
+				reply(c, good ? 200 : 400, good ? R"({"response":{"tokens":{"cookies":{".amazon.de":[{"Name":"session-id","Value":"s1"},{"Name":"at-acbde","Value":"a1"}]}}}})" : "{}");
+			} else if (first.find("GET /api/language ") == 0) {
+				reply(c, 200, "{}", "Set-Cookie: csrf=c123; Path=/; Secure\r\n");
+			} else if (first.find("GET /api/devices-v2/device") == 0) {
+				reply(c, 200, R"({"devices":[{"accountName":"Küche","serialNumber":"S1","deviceType":"T1","deviceOwnerCustomerId":"C1","deviceFamily":"ECHO"},)"
+					R"({"accountName":"Büro","serialNumber":"S2","deviceType":"T2","deviceOwnerCustomerId":"C1","deviceFamily":"ECHO"},)"
+					R"({"accountName":"Phone","serialNumber":"S3","deviceType":"T3","deviceFamily":"VOX"}]})");
+			} else if (first.find("POST /api/behaviors/preview ") == 0) {
+				previews++;
+				preview_body = body;
+				preview_csrf = header(req, "csrf");
+				preview_cookie = header(req, "cookie");
+				reply(c, 200, "");
+			} else
+				reply(c, 404, "{}");
+			::close(c);
+		}
+	}
+};
+}
+
+TEST_F(PluginsTest, AlexaSpeak)
+{
+	if (!std::filesystem::exists(exec_path() / "libalexa.so"))
+		GTEST_SKIP() << "no alexa plugin";
+	FakeAmazon amazon;
+	ASSERT_TRUE(amazon.start());
+	std::string base = "http://127.0.0.1:" + std::to_string(FakeAmazon::PORT);
+	auto state = std::filesystem::temp_directory_path() / "in10d-alexa-test.json";
+	std::filesystem::remove(state);
+	json conf{ { "alexa", { { "device", "Büro" }, { "state_file", state.string() },
+		{ "urls", { { "www", base }, { "alexa", base }, { "api", base }, { "login", base } } } } } };
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::NONE);
+	plugins.load(conf);
+
+	// not logged in: the URL to log in with, PKCE and the device as client
+	std::string login;
+	ASSERT_TRUE(wait_until([&] { login = read_file("alexa/login"); return login.find("/ap/signin?") != std::string::npos; }, 3000)) << login;
+	EXPECT_NE(login.find("openid.oa2.client_id=device%3A"), std::string::npos);
+	std::smatch m;
+	ASSERT_TRUE(std::regex_search(login, m, std::regex("code_challenge=([A-Za-z0-9_-]+)")));
+	std::string challenge = m[1];
+
+	// the address the browser ends on
+	std::string answer = base + "/ap/maplanding?openid.assoc_handle=x&openid.oa2.authorization_code=ANcode%2B1&openid.mode=id_res";
+	EXPECT_EQ(plugins.file_write("alexa/login", answer.data(), answer.size()), (int)answer.size());
+	ASSERT_TRUE(wait_until([] { return read_file("status/alexa").find("echo \"Büro\"") != std::string::npos; }, 5000))
+		<< read_file("status/alexa");
+	std::string st = read_file("status/alexa");
+	EXPECT_NE(st.find("login yes"), std::string::npos) << st;
+	EXPECT_EQ(st.find("Phone"), std::string::npos) << st;
+	{
+		std::lock_guard<std::mutex> lk(amazon.m);
+		json reg = json::parse(amazon.register_body);
+		EXPECT_EQ(reg["auth_data"]["authorization_code"], "ANcode+1");
+		// the verifier sent is the one of the challenge in the URL
+		std::string v = reg["auth_data"]["code_verifier"];
+		unsigned char md[EVP_MAX_MD_SIZE];
+		unsigned int len = 0;
+		EVP_Digest(v.data(), v.size(), md, &len, EVP_sha256(), nullptr);
+		std::string b64(4 * ((len + 2) / 3), '\0');
+		EVP_EncodeBlock((unsigned char*)b64.data(), md, (int)len);
+		b64.erase(b64.find_last_not_of("=\n") + 1);
+		std::replace(b64.begin(), b64.end(), '+', '-');
+		std::replace(b64.begin(), b64.end(), '/', '_');
+		EXPECT_EQ(b64, challenge);
+		EXPECT_EQ(reg["registration_data"]["device_type"], "A2IVLV5VM2W81");
+	}
+	// the login is kept, for the owner only
+	ASSERT_TRUE(std::filesystem::exists(state));
+	EXPECT_EQ(std::filesystem::status(state).permissions() & std::filesystem::perms::all,
+		std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+
+	// speak on another Echo than the default one
+	auto preview = [&](int n) {
+		wait_until([&] { return amazon.previews >= n; }, 5000);
+		std::lock_guard<std::mutex> lk(amazon.m);
+		json b = json::parse(amazon.preview_body, nullptr, false);
+		return b.is_object() ? json::parse(b["sequenceJson"].get<std::string>()) : json();
+	};
+	std::string say = "Küche: Es sind 21.5 Grad";
+	EXPECT_EQ(plugins.file_write("alexa/say", say.data(), say.size()), (int)say.size());
+	json seq = preview(1);
+	json node = seq["startNode"];
+	EXPECT_EQ(node["type"], "Alexa.Speak") << seq.dump();
+	EXPECT_EQ(node["operationPayload"]["textToSpeak"], "Es sind 21,5 Grad");
+	EXPECT_EQ(node["operationPayload"]["deviceSerialNumber"], "S1");
+	EXPECT_EQ(node["operationPayload"]["customerId"], "C1");
+	{
+		std::lock_guard<std::mutex> lk(amazon.m);
+		EXPECT_EQ(amazon.preview_csrf, "c123");
+		EXPECT_NE(amazon.preview_cookie.find("session-id=s1"), std::string::npos);
+		EXPECT_NE(amazon.preview_cookie.find("csrf=c123"), std::string::npos);
+	}
+	// the default Echo, a long text in parts
+	std::string longtext(300, 'a');
+	longtext[120] = ' ';
+	EXPECT_EQ(plugins.file_write("alexa/say", longtext.data(), longtext.size()), (int)longtext.size());
+	seq = preview(2);
+	EXPECT_EQ(seq["startNode"]["nodesToExecute"].size(), 2u) << seq.dump();
+	EXPECT_EQ(seq["startNode"]["nodesToExecute"][0]["operationPayload"]["deviceSerialNumber"], "S2");
+	// all Echos
+	EXPECT_EQ(plugins.file_write("alexa/announce", "Tür offen", 10), 10);
+	seq = preview(3);
+	EXPECT_EQ(seq["startNode"]["type"], "AlexaAnnouncement");
+	EXPECT_EQ(seq["startNode"]["operationPayload"]["target"]["devices"].size(), 2u);
+	// volume
+	EXPECT_EQ(plugins.file_write("alexa/volume", "Küche: 40", 10), 10);
+	seq = preview(4);
+	EXPECT_EQ(seq["startNode"]["type"], "Alexa.DeviceControls.Volume");
+	EXPECT_EQ(seq["startNode"]["operationPayload"]["value"], 40);
+	EXPECT_TRUE(wait_until([] { return read_file("status/alexa").find("sent 4 failed 0") != std::string::npos; }, 3000))
+		<< read_file("status/alexa");
+
+	// a restart: logged in from the state file, no login again
+	plugins.cleanup();
+	int ex = amazon.exchanges;
+	plugins.load(conf);
+	EXPECT_TRUE(wait_until([&] { return amazon.exchanges > ex; }, 5000));
+	EXPECT_NE(read_file("alexa/login").find("logged in"), std::string::npos);
+
+	logger.set_level(lvl);
+	plugins.cleanup();
+	std::filesystem::remove(state);
+}
+
+/* --- telegram: receiving and routing, against a fake Bot API --- */
+
+namespace {
+class FakeTelegram {
+public:
+	static constexpr int PORT = 18096;
+	std::mutex m;
+	std::vector<json> pending;
+	std::vector<std::string> sent;
+	long long last_offset = -1;
+	std::atomic<int> polls{0};
+
+	bool start()
+	{
+		fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		int one = 1;
+		if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0)
+			return false;
+		sockaddr_in a{};
+		a.sin_family = AF_INET;
+		a.sin_port = htons(PORT);
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (::bind(fd, (sockaddr*)&a, sizeof(a)) != 0 || ::listen(fd, 8) != 0)
+			return false;
+		th = std::thread([this] { run(); });
+		return true;
+	}
+	~FakeTelegram()
+	{
+		stop = true;
+		if (fd >= 0)
+			::shutdown(fd, SHUT_RDWR);
+		if (th.joinable())
+			th.join();
+		if (fd >= 0)
+			::close(fd);
+	}
+	/* a message as Telegram delivers it */
+	void push(long long chat, const std::string& text, long long age = 0)
+	{
+		std::lock_guard<std::mutex> lk(m);
+		long long now = std::chrono::duration_cast<std::chrono::seconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count();
+		pending.push_back({ { "update_id", ++last_id },
+			{ "message", { { "message_id", last_id }, { "date", now - age },
+				{ "chat", { { "id", chat }, { "type", "private" } } }, { "text", text } } } });
+	}
+	size_t sent_count()
+	{
+		std::lock_guard<std::mutex> lk(m);
+		return sent.size();
+	}
+
+private:
+	int fd = -1;
+	long long last_id = 1000;
+	std::atomic<bool> stop{false};
+	std::thread th;
+
+	void run()
+	{
+		while (!stop) {
+			int c = ::accept(fd, nullptr, nullptr);
+			if (c < 0)
+				return;
+			timeval tv{ 2, 0 };
+			setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+			std::string req;
+			char buf[8192];
+			ssize_t n;
+			while ((n = ::recv(c, buf, sizeof(buf), 0)) > 0) {
+				req.append(buf, (size_t)n);
+				size_t he = req.find("\r\n\r\n");
+				if (he == std::string::npos)
+					continue;
+				std::string low = req.substr(0, he);
+				std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+				size_t cl = low.find("content-length:");
+				size_t need = he + 4 + (cl == std::string::npos ? 0 : std::strtoul(low.c_str() + cl + 15, nullptr, 10));
+				if (req.size() >= need)
+					break;
+			}
+			std::string first = req.substr(0, req.find("\r\n"));
+			std::string body;
+			if (first.find("GET /botT0K/getUpdates?") == 0) {
+				polls++;
+				std::smatch mo;
+				std::lock_guard<std::mutex> lk(m);
+				if (std::regex_search(first, mo, std::regex("offset=(\\d+)")))
+					last_offset = std::stoll(mo[1]);
+				json res = json::array();
+				for (auto& u : pending)
+					if (u["update_id"].get<long long>() >= last_offset)
+						res.push_back(u);
+				pending.clear();
+				body = json{ { "ok", true }, { "result", res } }.dump();
+			} else if (first.find("POST /botT0K/sendMessage ") == 0) {
+				std::lock_guard<std::mutex> lk(m);
+				size_t he = req.find("\r\n\r\n");
+				sent.push_back(he == std::string::npos ? "" : req.substr(he + 4));
+				body = R"({"ok":true})";
+			}
+			std::string r = std::string("HTTP/1.1 ") + (body.empty() ? "404" : "200") +
+				" X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+				std::to_string(body.size()) + "\r\n\r\n" + body;
+			(void)::send(c, r.data(), r.size(), MSG_NOSIGNAL);
+			::close(c);
+			// an empty long poll: not at full speed
+			if (body.find("\"result\":[]") != std::string::npos)
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+	}
+};
+}
+
+TEST_F(PluginsTest, TelegramReceive)
+{
+	if (!std::filesystem::exists(exec_path() / "libtelegram.so"))
+		GTEST_SKIP() << "no telegram plugin";
+	FakeTelegram tg;
+	ASSERT_TRUE(tg.start());
+	std::string base = "http://127.0.0.1:" + std::to_string(FakeTelegram::PORT);
+	json conf{ { "example", json::object() },
+		{ "telegram", { { "token", "T0K" }, { "chat_id", 42 }, { "receive", true }, { "api", base },
+			{ "min_interval_ms", 0 }, { "default", "example/echo" },
+			{ "routes", { { "E", "example/echo" },
+				{ "x", { { "file", "example/echo" }, { "value", "fixed" } } },
+				{ "bad", "nope/file" } } } } } };
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::NONE);
+	plugins.load(conf);
+	ASSERT_TRUE(wait_until([&] { return tg.polls > 0; }, 3000));
+
+	// delivered by the poller, written by the next periodic action
+	auto routed_to_echo = [&](const std::string& want) {
+		return wait_until([&] {
+			plugins.action(ACT_PERIODIC_SECOND);
+			return read_file("example/echo") == want;
+		}, 3000);
+	};
+	tg.push(42, "/E@in10d_bot hallo");
+	EXPECT_TRUE(routed_to_echo("hallo")) << read_file("example/echo");
+	tg.push(42, "x what ever");
+	EXPECT_TRUE(routed_to_echo("fixed")) << read_file("example/echo");
+	// no route: the whole text to the default
+	tg.push(42, "Essen ist fertig");
+	EXPECT_TRUE(routed_to_echo("Essen ist fertig")) << read_file("example/echo");
+
+	// another chat and a message from before a restart: ignored
+	tg.push(7, "e stranger");
+	tg.push(42, "e too old", 3600);
+	tg.push(42, "e last");
+	EXPECT_TRUE(routed_to_echo("last")) << read_file("example/echo");
+	std::string st = read_file("telegram/send");
+	EXPECT_NE(st.find("received 4 routed 4 ignored 2"), std::string::npos) << st;
+	{
+		std::lock_guard<std::mutex> lk(tg.m);
+		// what was taken is confirmed with the next offset
+		EXPECT_GE(tg.last_offset, 1006);
+	}
+
+	// a failing write and the help are answered in the chat
+	tg.push(42, "bad x");
+	EXPECT_TRUE(wait_until([&] { plugins.action(ACT_PERIODIC_SECOND); return tg.sent_count() >= 1; }, 3000));
+	tg.push(42, "?");
+	EXPECT_TRUE(wait_until([&] { plugins.action(ACT_PERIODIC_SECOND); return tg.sent_count() >= 2; }, 3000));
+	{
+		std::lock_guard<std::mutex> lk(tg.m);
+		ASSERT_EQ(tg.sent.size(), 2u);
+		EXPECT_NE(tg.sent[0].find("nope%2Ffile"), std::string::npos) << tg.sent[0];
+		EXPECT_NE(tg.sent[1].find("e%20-%3E%20example%2Fecho"), std::string::npos) << tg.sent[1];
+		EXPECT_NE(tg.sent[1].find("chat_id=42"), std::string::npos) << tg.sent[1];
+	}
+
+	logger.set_level(lvl);
+	plugins.cleanup();
 }

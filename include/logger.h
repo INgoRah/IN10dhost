@@ -6,7 +6,7 @@
 #include <mutex>
 #include <string>
 #ifdef TESTING
-#include <gtest/gtest_prod.h>
+#include "../test/friends.h"
 #endif
 
 enum class LogLevel {
@@ -73,7 +73,7 @@ private:
 #ifdef TESTING
 	// the labels are only written to a terminal, which a test run's
 	// output need not be
-	FRIEND_TEST(main, Logging);
+	TEST_FRIENDS_LOGGER
 #endif
 	Recent recent_warn, recent_err;
 };

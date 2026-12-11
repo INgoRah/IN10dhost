@@ -1,7 +1,7 @@
 #ifndef _DS2408_H
 #define _DS2408_H
 #ifdef TESTING
-#include <gtest/gtest_prod.h>
+#include "../test/friends.h"
 #endif
 #include <array>
 #include <atomic>
@@ -137,18 +137,7 @@ class ds2408 : public OwDev, public IDS2408 {
 		// raw answers (8 registers, CRC16) for the next register reads,
 		// taken before the simulated good read above
 		std::vector<std::array<uint8_t, 10>> sim_reads;
-		FRIEND_TEST(FsTest, Ds2408Watchdog);
-		FRIEND_TEST(PluginsTest, WebState);
-		FRIEND_TEST(PluginsTest, FritzboxWlanAuto);
-		FRIEND_TEST(PluginsTest, Ds2408DeviceSwitched);
-		FRIEND_TEST(FsTest, StaleDevice);
-		FRIEND_TEST(FsTest, Ds2408PowerOn);
-		FRIEND_TEST(PluginsTest, JsEngineDs2408Calls);
-		FRIEND_TEST(FsTest, Ds2408RegReadCrc);
-		FRIEND_TEST(FsTest, Ds2408WatchdogNoAlarm);
-		FRIEND_TEST(FsTest, Ds2408Firmware);
-		FRIEND_TEST(FsTest, Ds2408WriteErrors);
-		FRIEND_TEST(FsTest, Ds2408UncachedRead);
+		TEST_FRIENDS_DS2408
 		// fw_enter() calls
 		int sim_bl_enters = 0;
 #endif
