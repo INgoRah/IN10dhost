@@ -130,8 +130,8 @@ Available to scripts:
 | `ow.brightness_set(rom, value)` | hand a ds2408 the current brightness 0..255, for devices without their own light sensor |
 | `ow.threshold_set(rom, value)` | brightness 0..255 above which a ds2408's timed lights switch |
 | `ow.extport_set(rom, ddr, port)` | set a ds2408's extended port (experimental, owSlave PORTC/DDRC; PC0..PC5) |
-| `ow.notify(text)` | queue a message for the [telegram](#telegram) plugin, `false` if it is not loaded or not set up; returns at once, the sending happens in a thread of its own |
-| `ow.notify_photo(url[, caption])` | the telegram plugin downloads the picture at `url` (e.g. a camera snapshot) and sends it with the optional caption; if the download fails the caption goes out as text. `false` if telegram is not loaded or set up |
+| `ow.notify(text)` | short for `ow.file_write("telegram/send", text)`: queue a message for the [telegram](#telegram) plugin, `false` if it is not loaded or not set up; returns at once, the sending happens in a thread of its own |
+| `ow.notify_photo(url[, caption])` | short for `ow.file_write("telegram/photo", url + "\n" + caption)`: the telegram plugin downloads the picture at `url` (e.g. a camera snapshot) and sends it with the optional caption; if the download fails the caption goes out as text. `false` if telegram is not loaded or set up |
 | `ow.sleep(ms)` | wait 0..100 ms, e.g. for a pulse between two calls; counts towards the 200 ms limit |
 | `ow.temp(rom)` | read a ds1820 temperature, `null` if that rom is not one |
 | `ow.volt(rom, channel)` | read a cached ds2450 voltage |
@@ -143,6 +143,7 @@ Available to scripts:
 | `ow.file_add(path, size)` | add a file to the file system, e.g. `"status/my_stuff"`, true when it could be added (see [Files](#files)) |
 | `ow.file_remove(path)` | remove one of the script's files again |
 | `ow.file_read(path)` | read a file of any plugin or script as a string, e.g. `"fritzbox/home"`; `null` when it fails. A file of the calling script itself gives `null` (it is running already) |
+| `ow.file_write(path, data)` | write `data` as text to a file of any plugin or script, e.g. `ow.file_write("alexa/announce", "Post ist da")`; `true` when it was taken. Another script's file runs its `onWrite()`; a file of the calling script itself gives `false` |
 | `ow.config_set(key, value)` | set one of the script's [options](#script-options) to any JSON value, `undefined` removes it; saved with the config when in10dfs stops |
 | `ow.http_post(url, body, opts, cb)` | the same as a POST of `body`; `opts` (or `null`): `headers` as `["Name: value", ...]`, `user` and `password` for basic or digest authentication, whichever the server asks for. Redirects are not followed |
 | `ow.probe(ip, ports, cb)` | is an IPv4 address there: an ICMP echo and a TCP connect to each of `ports` (at most 4; `null`: 62078, which an iPhone answers asleep too), in the background; a reply or a refused connection counts. `cb(1, "icmp"\|"tcp")` or `cb(0, "")` within 1.5 s. Needs no libcurl; ICMP needs root or `net.ipv4.ping_group_range` |
@@ -454,6 +455,46 @@ printf 'http://cam/snap.jpg\nDoorbell' > /mnt/1wire/telegram/photo
  A failed send is
 retried a few times and then dropped with a warning in the log.
 
+### Receiving
+
+With `"receive": true` the plugin also reads the messages sent to the
+bot (long polling of `getUpdates`). Only text messages of the
+configured `chat_id` count, all others are ignored. The first word of
+a message picks a route; the rest of the message, or the route's fixed
+`value`, is written to the route's file. Messages without a route go
+to `default` (`alexa/announce` unless set; `""` ignores them).
+
+```json
+"telegram": { "token": "...", "chat_id": "-100123456", "receive": true,
+    "routes": { "s": "alexa/say",
+                "l": "29.0702F8FD66775E/level.0",
+                "p": { "file": "presence/run", "value": "1" } },
+    "default": "alexa/announce" }
+```
+
+| Message | Written |
+|---|---|
+| `s Küche: Essen ist fertig` | `alexa/say` ← `Küche: Essen ist fertig` |
+| `/l 30` | `29.0702F8FD66775E/level.0` ← `30` |
+| `p` | `presence/run` ← `1` |
+| `Bin in 10 Minuten da` | `alexa/announce` ← the whole text |
+| `?` or `/help` | answered with the list of routes |
+
+Words match without case, a leading `/` and an `@botname` suffix, so
+Telegram bot commands work too. A write that fails is answered in the
+chat. Messages older than 5 minutes, sent while in10dfs was down, are
+dropped. `telegram/send` then also shows `received / routed / ignored`.
+
+Notes:
+- Only one client may poll a bot. If another one does, e.g. an
+  ioBroker telegram adapter with the same token, Telegram answers 409
+  and `telegram/send` shows `receive error: another client polls this bot`.
+- In a group, a bot with privacy mode on (the default) only gets
+  messages starting with `/`. Turn it off with @BotFather
+  (`/setprivacy`), or use `/` commands.
+- Everyone in the chat can use the routes, so only route to files you
+  are fine with them writing.
+
 To get device problems in Telegram, load [warnings.js](warnings.js) with
 the jsengine: `crc_failed` goes out at once, the noisier `crc` at most
 once per device and ten minutes, with a count of the repeats.
@@ -464,7 +505,7 @@ A small web page for phone and desktop: a card per room with its
 lights, heating and other outputs to switch (a slider 0..100 % for a
 PWM output), its inputs (motion, contacts), its temperature and
 humidity, plus "all lights off". Two
-tabs: "Home" for the whole house, "Rooms" for the room cards (the tab
+tabs (more: "Devices" and "Logs", below): "Home" for the whole house, "Rooms" for the room cards (the tab
 is kept in the address, `#rooms`). Home shows:
 
 - the weather, with [weather.js](weather.js) running: the temperature
@@ -526,6 +567,32 @@ function onRead(path) {
 
 [fritzbox.js](fritzbox.js) shows the network with the WLAN switch, the
 people and the watched devices there.
+
+### Logs tab
+
+The "Logs" tab shows the newest daily report (an older one from the
+list), the system journal of yesterday and of today so far, with a
+filter for lines. They are plain text, so they can be fetched with
+`curl` as well, e.g. by a script that has them read by a tool:
+
+| Path | Text |
+|---|---|
+| `GET /api/logs` | `{"reports": ["2026-12-10", ...]}`, newest first |
+| `GET /api/logs/report` | the newest daily report |
+| `GET /api/logs/report/2026-12-09` | the report of that date |
+| `GET /api/logs/journal/yesterday` | `journalctl --since yesterday --until today` |
+| `GET /api/logs/journal/today` | `journalctl --since today` |
+
+The reports are the files `<date>.txt` in `reports`
+(`/var/lib/in10dfs/reports`), which daily-report.py writes. A journal
+longer than 4 MB is cut to its end; journalctl gets 15 s, the page
+waits for it meanwhile. The journal holds everything the system logs,
+so it is readable by anyone who may open the page: set `auth`, or
+`"logs": false` to switch the tab off.
+
+```json
+"web": { "logs": true, "reports": "/var/lib/in10dfs/reports", "journalctl": "journalctl" }
+```
 
 ### HTTPS
 
@@ -592,6 +659,81 @@ certificate (see above), over HTTP "Add to Home screen" gives a
 shortcut that opens in the browser. The
 manifest and icons are served without `auth`, browsers fetch them
 without credentials.
+
+## alexa
+
+The Echos speak, announce and set their volume, through the web API of
+the Alexa app, as ioBroker.alexa2 does. The API is not official: Amazon
+may change it, and it needs the internet. Built with libcurl and
+OpenSSL.
+
+```sh
+echo "Essen ist fertig"        > /mnt/1wire/alexa/say        # the default Echo
+echo "Küche: Essen ist fertig" > /mnt/1wire/alexa/say        # that Echo
+echo "Die Haustür ist offen"   > /mnt/1wire/alexa/announce   # all Echos, with the chime
+echo "Küche: 40"               > /mnt/1wire/alexa/volume
+```
+
+An Echo is named as in the Alexa app; `status/alexa` lists them. A
+longer text is spoken in parts of 250 characters, a decimal point is
+read as a comma (not for English).
+
+**Login**, once (password and second factor; no program can do that
+for you):
+
+1. `cat /mnt/1wire/alexa/login` gives a URL; open it in a browser.
+2. Log in. It ends on an empty or "not found" page whose address starts
+   with `https://www.amazon.com/ap/maplanding?`.
+3. Copy that whole address and write it:
+   `echo '<address>' > /mnt/1wire/alexa/login`
+
+The plugin registers as a device "in10d" of the account and keeps a
+refresh token in `state_file` (mode 600, written at once). Its session
+cookies are renewed every 4 days. To log in again write `new` to
+`alexa/login`; to log out remove the device in the Amazon account and
+delete the file.
+
+| Option | Default | |
+|---|---|---|
+| `device` | the first Echo | the Echo of `alexa/say` without a name |
+| `domain` | `amazon.de` | the account's Amazon site |
+| `language` | `de-DE` | |
+| `state_file` | `/opt/lib/in10dfs/alexa.json` | the login, secret |
+
+## hue
+
+The lights for Alexa: the plugin acts as a Hue bridge on the LAN, the
+same as Tasmota's Hue emulation. An Echo finds it with "Alexa, discover
+devices" and switches the lights directly, without a skill or an
+account of ours.
+
+```json
+"plugins": {
+    "hue": { "names": { "29.0501FAFE66779D/1": "Fernseher" } }
+}
+```
+
+Every output pin with role `light` is a lamp, named like the pin with
+spaces for underscores (`Büro_Schrank` is "Büro Schrank"). A PWM
+pin can be dimmed ("Alexa, Bild auf 30 Prozent"), a plain one only
+switched on and off. Options, all optional:
+
+| Option | Default | |
+|---|---|---|
+| `roles` | `["light"]` | the roles offered, e.g. `["light", "socket"]` |
+| `exclude` | `[]` | pins left out, as `"<rom>/<pin>"` |
+| `names` | `{}` | another name for Alexa, by `"<rom>/<pin>"` |
+| `ip` | `""` | the address given to the Echo; by default the one its search came in on |
+| `port` | `80` | the Echo only asks port 80; another one is for tests |
+| `ssdp_port` | `1900` | the same |
+
+Port 80 has to be free on the board: not the web plugin's port, not
+ioBroker's. A light keeps its id as long as rom and pin stay the same,
+so a renamed pin is renamed in the Alexa app too, after another
+discovery. `status/hue` lists the lights with their ids, and how often
+the Echo searched, asked and switched - the place to look when
+discovery finds nothing. Anyone in the LAN can switch the lights this
+way, as with a real bridge.
 
 ## Script options
 

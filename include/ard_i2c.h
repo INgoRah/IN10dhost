@@ -1,6 +1,6 @@
 #include <stdint.h>
 #ifdef TESTING
-#include <gtest/gtest_prod.h>
+#include "../test/friends.h"
 #endif
 #include "ow_devices.h"
 #include "fs_table.h"
@@ -51,8 +51,7 @@ class Ard_i2c : public OwDev{
 		static const size_t n_table;
 #ifdef TESTING
 		// GTest testing support
-		FRIEND_TEST(FsTest, ArduinoPower);
-		FRIEND_TEST(DevTest, ArduinoMeter);
+		TEST_FRIENDS_ARD_I2C
 #endif
 	public:
 		using OwDev::OwDev;

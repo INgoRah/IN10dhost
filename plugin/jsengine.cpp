@@ -71,6 +71,10 @@
  *                            as text (at most 16 KB); null when there is
  *                            none or it cannot be read, also for one of
  *                            the calling script itself
+ *   ow.file_write(path, data) write data (as text) to a file of any
+ *                            plugin, e.g. ow.file_write("alexa/announce",
+ *                            "Post ist da"); true when it was taken,
+ *                            false also for a file of the calling script
  *   ow.config_set(key, value)
  *                            set an option of this script (a JSON value;
  *                            undefined removes it), seen by ow.config()
@@ -116,6 +120,7 @@
 #include <filesystem>
 #include <map>
 #include <format>
+#include <optional>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -145,6 +150,8 @@
 
 /* how long one script callback may run before it is interrupted */
 #define SCRIPT_TIMEOUT_MS 200
+/* events that came in while a script ran, delivered after it */
+#define MAX_DEFERRED 32
 /* the longest ow.sleep(), well within SCRIPT_TIMEOUT_MS */
 #define SCRIPT_SLEEP_MAX_MS 100
 /* ow.http_get(): the whole request, the largest answer kept, how many
@@ -198,8 +205,18 @@ private:
 	/* a script that drives a PIO from its ACT_DEV_CHANGE handler would
 	   otherwise re-enter through ds2408::pio_set() without end */
 	int depth;
-	/* in ow.file_read(): another script's onRead() may run nested */
-	bool nested_read = false;
+	/* actions that arrived while a script ran (it switched a PIO, the
+	   device reported the change back at once): they go to the scripts
+	   right after it returned */
+	struct Deferred {
+		int code;
+		int val;
+		std::optional<json> data;
+	};
+	std::deque<Deferred> deferred;
+	/* in ow.file_read()/ow.file_write(): another script's onRead() or
+	   onWrite() may run nested */
+	bool nested_call = false;
 	std::chrono::steady_clock::time_point deadline;
 
 	/* ow.http_get(): the requests go to a thread of its own, the answers
@@ -614,8 +631,20 @@ private:
 		return JS_NewBool(ctx, ok);
 	}
 
-	/* A write to a file of the telegram plugin. False when it is not
-	   loaded or not set up. */
+	/* The one way a script writes a file of another plugin or script:
+	   another script's onWrite() runs nested, the calling script's own
+	   files give -EBUSY. */
+	static int write_file(JsEngine* self, const std::string& path, const std::string& data)
+	{
+		bool was = self->nested_call;
+		self->nested_call = true;
+		int rc = self->files->file_write(path, data.data(), data.size());
+		self->nested_call = was;
+		return rc;
+	}
+
+	/* ow.notify()/ow.notify_photo(): file_write to a file of the
+	   telegram plugin. False when it is not loaded or not set up. */
 	static JSValue notify_file(JSContext* ctx, int argc, JSValueConst* argv, const char* file, bool second)
 	{
 		JsEngine* self = engine_of(ctx);
@@ -636,9 +665,7 @@ private:
 			data += "\n" + std::string(cap, len2);
 			JS_FreeCString(ctx, cap);
 		}
-		int rc = self->files->file_write(file, data.data(), data.size());
-
-		return JS_NewBool(ctx, rc >= 0);
+		return JS_NewBool(ctx, write_file(self, file, data) >= 0);
 	}
 
 	/* ow.file_read(path): a file of any plugin, null when it fails */
@@ -656,13 +683,35 @@ private:
 		std::vector<char> buf(16384);
 		// another script's file runs its onRead() in here, nested;
 		// one that is running itself (this one) gives -EBUSY
-		bool was = self->nested_read;
-		self->nested_read = true;
+		bool was = self->nested_call;
+		self->nested_call = true;
 		int n = self->files->file_read(path, buf.data(), buf.size());
-		self->nested_read = was;
+		self->nested_call = was;
 		if (n < 0)
 			return JS_NULL;
 		return JS_NewStringLen(ctx, buf.data(), (size_t)n);
+	}
+
+	/* ow.file_write(path, data): data as text to a file of any plugin,
+	   e.g. "alexa/announce"; true when it was taken */
+	static JSValue js_file_write(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+	{
+		JsEngine* self = engine_of(ctx);
+		size_t len;
+
+		if (argc < 2 || self == nullptr || self->files == nullptr)
+			return JS_FALSE;
+		const char* p = JS_ToCString(ctx, argv[0]);
+		if (p == nullptr)
+			return JS_EXCEPTION;
+		std::string path(p);
+		JS_FreeCString(ctx, p);
+		const char* d = JS_ToCStringLen(ctx, &len, argv[1]);
+		if (d == nullptr)
+			return JS_EXCEPTION;
+		std::string data(d, len);
+		JS_FreeCString(ctx, d);
+		return JS_NewBool(ctx, write_file(self, path, data) >= 0);
 	}
 
 	static JSValue js_config_set(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
@@ -1296,6 +1345,8 @@ private:
 			JS_NewCFunction(ctx, js_http_post, "http_post", 4));
 		JS_SetPropertyStr(ctx, owobj, "file_read",
 			JS_NewCFunction(ctx, js_file_read, "file_read", 1));
+		JS_SetPropertyStr(ctx, owobj, "file_write",
+			JS_NewCFunction(ctx, js_file_write, "file_write", 2));
 		JS_SetPropertyStr(ctx, owobj, "config_set",
 			JS_NewCFunction(ctx, js_config_set, "config_set", 2));
 		JS_SetPropertyStr(ctx, owobj, "probe",
@@ -1427,10 +1478,10 @@ private:
 	int call_file(const char* name, const string& path, const char* data, size_t size,
 		JSValue& res, JSContext*& ctx)
 	{
-		/* from inside a script only an onRead() of another one, by
-		   ow.file_read() */
+		/* from inside a script only an onRead()/onWrite() of another
+		   one, by ow.file_read()/ow.file_write() */
 		bool nested = depth > 0;
-		if (nested && !(nested_read && data == nullptr))
+		if (nested && !nested_call)
 			return -EBUSY;
 		enter();
 		Script* sc = script_owning(path);
@@ -1782,9 +1833,13 @@ public:
 		if (depth > 0) {
 			/* reached from inside a script callback, e.g. the script
 			   drove a PIO and ds2408::pio_set() dispatched
-			   ACT_DEV_CHANGE straight back at us */
-			if (logger)
-				logger->warn(std::format("jsengine: dropping re-entrant action {}", ev.code));
+			   ACT_DEV_CHANGE straight back at us: QuickJS cannot run
+			   another handler now, it gets it when this one is done */
+			if (deferred.size() < MAX_DEFERRED)
+				deferred.push_back({ ev.code, ev.val,
+					ev.data ? std::optional<json>(*ev.data) : std::nullopt });
+			else if (logger)
+				logger->warn(std::format("jsengine: too many events meanwhile, dropping action {}", ev.code));
 			return 0;
 		}
 		enter();
@@ -1795,13 +1850,39 @@ public:
 		if ((ev.code == ACT_INITIALIZED || ev.code == ACT_READY) &&
 				std::find(seen.begin(), seen.end(), ev.code) == seen.end())
 			seen.push_back(ev.code);
+		deliver_deferred();
 
 		return ret;
+	}
+
+	/* the actions that came in while a script ran, once none runs; one
+	   may bring more (a script switching on every change), so only so
+	   many rounds */
+	void deliver_deferred()
+	{
+		if (depth > 0)
+			return;
+		for (int n = 0; !deferred.empty(); n++) {
+			if (n >= MAX_DEFERRED) {
+				if (logger)
+					logger->warn(std::format("jsengine: scripts keep switching on their own changes, "
+						"dropping {} events", deferred.size()));
+				deferred.clear();
+				break;
+			}
+			Deferred d = std::move(deferred.front());
+			deferred.pop_front();
+			ActionEvent e{ d.code, d.val, d.data ? &*d.data : nullptr };
+			for (auto& sc : scripts)
+				script_action(*sc, e);
+		}
 	}
 
 	int fs_read(const string& path, char* buf, size_t size) override
 	{
 		std::lock_guard<std::recursive_mutex> lock(mtx);
+		// what came in meanwhile goes out once all here is done
+		struct Later { JsEngine* e; ~Later() { e->deliver_deferred(); } } later{ this };
 		JSValue res;
 		JSContext* ctx = nullptr;
 		int err = call_file("onRead", path, nullptr, 0, res, ctx);
@@ -1830,6 +1911,8 @@ public:
 	int fs_write(const string& path, const char* buf, size_t size) override
 	{
 		std::lock_guard<std::recursive_mutex> lock(mtx);
+		// what came in meanwhile goes out once all here is done
+		struct Later { JsEngine* e; ~Later() { e->deliver_deferred(); } } later{ this };
 		JSValue res;
 		JSContext* ctx = nullptr;
 		int err = call_file("onWrite", path, buf, size, res, ctx);

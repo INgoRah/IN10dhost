@@ -28,6 +28,16 @@ nav { display: flex; flex: 1; justify-content: center; gap: .25rem; }
 nav button.tab { border: 0; background: none; color: var(--muted); padding: .4rem .7rem; border-radius: .5rem; }
 nav button.tab[aria-selected="true"] { background: var(--bg); color: var(--fg); font-weight: 600; }
 header button { white-space: nowrap; }
+/* not the card grid: one wide column, lines wrap at about 240
+   characters, a narrower screen scrolls sideways */
+#logs { display: block; overflow-x: auto; }
+#logs[hidden] { display: none; }
+#logs .bar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-bottom: .75rem; }
+#logs .bar button[aria-pressed="true"] { font-weight: 600; }
+#logs .bar input { flex: 1; min-width: 8rem; }
+#logs .bar .v { color: var(--muted); font-size: .85rem; }
+#logs pre { width: 240ch; max-width: none; margin: 0; padding: .75rem; background: var(--card); border: 1px solid var(--line); border-radius: .5rem;
+	font-size: .78rem; line-height: 1.35; white-space: pre-wrap; word-break: break-word; overflow-x: auto; }
 @media (max-width: 420px) {
 	header { gap: .4rem; }
 	nav { gap: 0; }
@@ -90,6 +100,7 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 		<button class="tab" role="tab" data-tab="home" type="button">Home</button>
 		<button class="tab" role="tab" data-tab="rooms" type="button">Rooms</button>
 		<button class="tab" role="tab" data-tab="devices" type="button" id="devtab" hidden>Devices</button>
+		<button class="tab" role="tab" data-tab="logs" type="button" id="logtab" hidden>Logs</button>
 	</nav>
 	<button id="alloff" type="button" title="All lights off">All off</button>
 </header>
@@ -97,6 +108,18 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 <main id="home" role="tabpanel"><p class="empty">Loading…</p></main>
 <main id="rooms" role="tabpanel" hidden></main>
 <main id="devices" role="tabpanel" hidden></main>
+<main id="logs" role="tabpanel" hidden>
+	<div class="bar">
+		<button type="button" data-log="report">Report</button>
+		<select id="logdate" title="Report of"></select>
+		<button type="button" data-log="journal/yesterday">Yesterday</button>
+		<button type="button" data-log="journal/today">Today</button>
+		<input id="logfilter" type="search" placeholder="Filter lines">
+		<a id="lograw" target="_blank" rel="noopener">raw</a>
+		<span class="v" id="loginfo"></span>
+	</div>
+	<pre id="logtext"></pre>
+</main>
 <script>
 "use strict";
 const ICON = { light: "💡", heating: "🔥", socket: "🔌", fan: "🌀", blind: "🪟",
@@ -400,15 +423,71 @@ function connect() {
 	es.onerror = () => { live = false; $conn.classList.remove("live"); };
 }
 
+// --- logs: the daily reports and the journal, as plain text ---
+const $logs = document.getElementById("logs");
+const $logtab = document.getElementById("logtab");
+const $logtext = document.getElementById("logtext");
+const $logdate = document.getElementById("logdate");
+const $logfilter = document.getElementById("logfilter");
+const $loginfo = document.getElementById("loginfo");
+const $lograw = document.getElementById("lograw");
+let logText = "", logWhich = "report";
+
+function showLog() {
+	const f = $logfilter.value.trim().toLowerCase();
+	const lines = f ? logText.split("\n").filter(l => l.toLowerCase().includes(f)) : null;
+	$logtext.textContent = lines ? lines.join("\n") : logText;
+	const n = logText ? logText.split("\n").length : 0;
+	$loginfo.textContent = lines ? `${lines.length} of ${n} lines` : `${n} lines`;
+}
+
+async function loadLog(which) {
+	logWhich = which;
+	for (const b of $logs.querySelectorAll("[data-log]"))
+		b.setAttribute("aria-pressed", b.dataset.log === which);
+	const path = "/api/logs/" + (which === "report" && $logdate.value ? "report/" + $logdate.value : which);
+	$lograw.href = path;
+	$logtext.textContent = "Loading…";
+	$loginfo.textContent = "";
+	try {
+		const r = await fetch(path);
+		logText = r.ok ? await r.text() : `${r.status} ${r.statusText}: ${(await r.text()).trim()}`;
+	} catch (e) {
+		logText = "Not reachable: " + e;
+	}
+	showLog();
+	// the newest lines of a journal are what you look for
+	if (which !== "report") window.scrollTo(0, document.body.scrollHeight);
+}
+
+async function initLogs() {
+	try {
+		const r = await fetch("/api/logs");
+		if (!r.ok) return;
+		const j = await r.json();
+		$logdate.replaceChildren(...j.reports.map(d => { const o = el("option", "", d); o.value = d; return o; }));
+		$logdate.hidden = !j.reports.length;
+		$logtab.hidden = false;
+		showTab();
+	} catch (e) { /* no logs: no tab */ }
+}
+for (const b of $logs.querySelectorAll("[data-log]"))
+	b.onclick = () => loadLog(b.dataset.log);
+$logdate.onchange = () => loadLog("report");
+$logfilter.oninput = showLog;
+
 // the tab in the address (#rooms), so a reload or a home screen
 // shortcut keeps it
 function showTab() {
 	let tab = location.hash.slice(1);
 	if (tab === "devices" && $devtab.hidden) tab = "home";
-	if (tab !== "rooms" && tab !== "devices") tab = "home";
+	if (tab === "logs" && $logtab.hidden) tab = "home";
+	if (tab !== "rooms" && tab !== "devices" && tab !== "logs") tab = "home";
 	$home.hidden = tab !== "home";
 	$rooms.hidden = tab !== "rooms";
 	$devices.hidden = tab !== "devices";
+	if ($logs.hidden && tab === "logs" && !logText) loadLog(logWhich);
+	$logs.hidden = tab !== "logs";
 	for (const b of document.querySelectorAll("nav .tab"))
 		b.setAttribute("aria-selected", b.dataset.tab === tab);
 }
@@ -419,6 +498,7 @@ showTab();
 
 document.getElementById("alloff").onclick = () => post("/api/role", { role: "light", on: false });
 connect();
+initLogs();
 </script>
 </body>
 </html>

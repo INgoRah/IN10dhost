@@ -18,6 +18,16 @@
  *   POST /api/role         {"role": "light", "on": false}
  *   POST /api/file         {"path": "fritzbox/wlan", "value": false}, the
  *                          switch of a panel (below), nothing else
+ *   GET  /api/logs         {"reports": ["2026-12-10", ...], newest first}
+ *   GET  /api/logs/report[/<YYYY-MM-DD>]
+ *                          a daily report as text, the newest by default
+ *   GET  /api/logs/journal/yesterday, .../today
+ *                          the system journal of that day as text, at
+ *                          most the last LOG_MAX bytes
+ *
+ * The logs are plain text so they can be fetched with curl as well,
+ * e.g. to have them read by a tool. The daily reports are the files
+ * <reports>/<date>.txt that daily-report.py writes.
  *
  * Panels: any plugin or script can put cards on the page (the "Devices"
  * tab) with a file below web/, e.g. web/fritzbox, that reads as a card
@@ -45,6 +55,10 @@
  *         everything else is sent on to HTTPS.
  *   ca    the CA certificate a phone needs to trust cert, see
  *         web-cert.sh
+ *   logs  false: no /api/logs (the journal shows everything the
+ *         system logs, to anyone who may open the page)
+ *   reports  "/opt/lib/in10dfs/reports", where the daily reports are
+ *   journalctl  "journalctl", the program that reads the journal
  *
  * Anyone who reaches the port can switch: keep it in the LAN, set auth.
  * With cert and key the port speaks HTTPS only (OpenSSL, when built
@@ -78,6 +92,8 @@
 #include <netinet/in.h>
 #include <csignal>
 #include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -108,6 +124,10 @@ constexpr int PING_S = 25;
 constexpr int PANEL_S = 2;
 constexpr size_t PANEL_MAX = 16384;
 constexpr size_t MAX_EVENT_CLIENTS = 16;
+// a log is cut to its last part beyond this
+constexpr size_t LOG_MAX = 4 * 1024 * 1024;
+// journalctl is stopped after this; the server waits meanwhile
+constexpr int JOURNAL_S = 15;
 
 std::string base64(const std::string& in)
 {
@@ -249,6 +269,9 @@ struct Config {
 	std::string key;
 	int http_port = 0;
 	std::string ca;
+	bool logs = true;
+	std::string reports = "/opt/lib/in10dfs/reports";
+	std::string journalctl = "journalctl";
 
 	bool operator==(const Config&) const = default;
 };
@@ -457,6 +480,156 @@ private:
 		return response(200, "OK", content_type(p), ss.str());
 	}
 
+	/* --- logs --- */
+
+	static bool is_date(const std::string& d)
+	{
+		if (d.size() != 10 || d[4] != '-' || d[7] != '-')
+			return false;
+		for (size_t i : { 0, 1, 2, 3, 5, 6, 8, 9 })
+			if (!std::isdigit((unsigned char)d[i]))
+				return false;
+		return true;
+	}
+
+	static std::string text_reply(const std::string& body)
+	{
+		return response(200, "OK", "text/plain; charset=utf-8", body);
+	}
+
+	// the dates of the reports there are, newest first
+	static std::vector<std::string> report_dates(const Config& c)
+	{
+		std::vector<std::string> d;
+		std::error_code ec;
+
+		for (auto it = std::filesystem::directory_iterator(c.reports, ec);
+		     !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+			const auto& p = it->path();
+			if (p.extension() == ".txt" && is_date(p.stem().string()))
+				d.push_back(p.stem().string());
+		}
+		std::sort(d.rbegin(), d.rend());
+		return d;
+	}
+
+	// keeps the end of a log; a line cut in two is dropped
+	static void keep_end(std::string& s, size_t max)
+	{
+		if (s.size() <= max)
+			return;
+		size_t cut = s.size() - max;
+		size_t nl = s.find('\n', cut);
+		cut = nl == std::string::npos ? cut : nl + 1;
+		s = std::format("... (the first {} bytes are left out)\n", cut) + s.substr(cut);
+	}
+
+	// journalctl for one day; empty and err set when it did not run
+	static std::string journal(const Config& c, const std::string& day, std::string& err)
+	{
+		std::vector<std::string> args = { c.journalctl, "--no-pager", "-o", "short-iso", "--since", day };
+		if (day == "yesterday") {
+			args.push_back("--until");
+			args.push_back("today");
+		}
+		std::vector<char*> argv;
+		for (auto& a : args)
+			argv.push_back(a.data());
+		argv.push_back(nullptr);
+
+		int fds[2];
+		if (pipe2(fds, O_CLOEXEC) != 0) {
+			err = std::strerror(errno);
+			return "";
+		}
+		posix_spawn_file_actions_t fa;
+		posix_spawn_file_actions_init(&fa);
+		posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+		posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+		pid_t pid;
+		int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+		posix_spawn_file_actions_destroy(&fa);
+		::close(fds[1]);
+		if (rc != 0) {
+			::close(fds[0]);
+			err = std::format("{}: {}", c.journalctl, std::strerror(rc));
+			return "";
+		}
+		std::string out;
+		char buf[65536];
+		auto end = std::chrono::steady_clock::now() + std::chrono::seconds(JOURNAL_S);
+		bool timeout = false;
+		for (;;) {
+			auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+				end - std::chrono::steady_clock::now()).count();
+			if (left <= 0) {
+				timeout = true;
+				break;
+			}
+			pollfd pf{ fds[0], POLLIN, 0 };
+			if (poll(&pf, 1, (int)left) < 0 && errno != EINTR)
+				break;
+			ssize_t n = ::read(fds[0], buf, sizeof(buf));
+			if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
+				break;
+			if (n > 0) {
+				out.append(buf, (size_t)n);
+				// only the end is kept, not all of a huge day
+				if (out.size() > 2 * LOG_MAX)
+					out.erase(0, out.size() - LOG_MAX);
+			}
+		}
+		::close(fds[0]);
+		if (timeout)
+			kill(pid, SIGKILL);
+		waitpid(pid, nullptr, 0);
+		keep_end(out, LOG_MAX);
+		if (timeout)
+			out += std::format("... (stopped after {} s)\n", JOURNAL_S);
+		return out;
+	}
+
+	std::string serve_log(const Config& c, const std::string& path)
+	{
+		if (path == "/api/logs") {
+			json r = json::array();
+			for (auto& d : report_dates(c))
+				r.push_back(d);
+			return json_reply(json{ { "reports", r }, { "journal", { "yesterday", "today" } } });
+		}
+		std::string rest = path.substr(std::strlen("/api/logs/"));
+		if (rest == "report" || rest.rfind("report/", 0) == 0) {
+			std::string date = rest.size() > 7 ? rest.substr(7) : "";
+			if (date.empty()) {
+				auto d = report_dates(c);
+				if (d.empty())
+					return error(404, "Not Found");
+				date = d.front();
+			}
+			if (!is_date(date))
+				return error(400, "Bad Request");
+			std::ifstream f(std::filesystem::path(c.reports) / (date + ".txt"), std::ios::binary);
+			if (!f)
+				return error(404, "Not Found");
+			std::ostringstream ss;
+			ss << f.rdbuf();
+			std::string t = ss.str();
+			keep_end(t, LOG_MAX);
+			return text_reply(t);
+		}
+		if (rest == "journal/today" || rest == "journal/yesterday") {
+			std::string err;
+			std::string t = journal(c, rest.substr(8), err);
+			if (!err.empty()) {
+				if (logger)
+					logger->warn("web: journal: " + err);
+				return response(503, "Service Unavailable", "text/plain; charset=utf-8", err + "\n");
+			}
+			return text_reply(t);
+		}
+		return error(404, "Not Found");
+	}
+
 	// the value of a member when it is there with that type
 	static bool get(const json& j, const char* key, std::string& v)
 	{
@@ -602,6 +775,8 @@ private:
 		} else if (req.method == "POST" && req.path == "/api/file") {
 			json j = json::parse(req.body, nullptr, false);
 			out = j.is_object() ? set_file(j) : error(400, "Bad Request");
+		} else if (req.method == "GET" && (req.path == "/api/logs" || req.path.rfind("/api/logs/", 0) == 0)) {
+			out = c.logs ? serve_log(c, req.path) : error(404, "Not Found");
 		} else if (req.method == "GET" && req.path.rfind("/api/", 0) != 0) {
 			out = serve_file(c, req.path);
 		} else {
@@ -1014,7 +1189,8 @@ public:
 		return json{ { "port", cfg.port }, { "bind", cfg.bind },
 			{ "root", cfg.root }, { "auth", cfg.auth },
 			{ "cert", cfg.cert }, { "key", cfg.key },
-			{ "http_port", cfg.http_port }, { "ca", cfg.ca } };
+			{ "http_port", cfg.http_port }, { "ca", cfg.ca },
+			{ "logs", cfg.logs }, { "reports", cfg.reports }, { "journalctl", cfg.journalctl } };
 	}
 
 	void config_set(const json& j) override
@@ -1030,6 +1206,9 @@ public:
 			get(j, "key", c.key);
 			get(j, "http_port", c.http_port);
 			get(j, "ca", c.ca);
+			get(j, "logs", c.logs);
+			get(j, "reports", c.reports);
+			get(j, "journalctl", c.journalctl);
 		}
 		if (c.http_port < 0 || c.http_port > 65535 || c.http_port == c.port) {
 			if (c.http_port)

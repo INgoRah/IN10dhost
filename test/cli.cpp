@@ -308,9 +308,9 @@ TEST_F(CliTest, LogDirDefaultsToOptLib)
 
 TEST_F(CliTest, LogDirBothFormsSetDir)
 {
-	Argv a({"--log-dir=/var/lib/in10d", "/mnt/1wire"});
+	Argv a({"--log-dir=/opt/lib/in10d", "/mnt/1wire"});
 	cli.parse(a.argc, a.argv());
-	EXPECT_EQ(cli.log_dir, "/var/lib/in10d");
+	EXPECT_EQ(cli.log_dir, "/opt/lib/in10d");
 	EXPECT_EQ(a.remaining(), std::vector<std::string>({"in10dfs", "/mnt/1wire"}));
 
 	Argv b({"--log-dir", "/home/in10d", "-f", "/mnt/1wire"});

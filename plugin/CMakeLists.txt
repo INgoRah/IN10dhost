@@ -22,6 +22,12 @@ if(NOT CURL_FOUND)
     list(REMOVE_ITEM PLUGIN_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/telegram.cpp")
 endif()
 
+# the alexa plugin needs both: HTTPS calls and SHA-256 for its login
+if(NOT CURL_FOUND OR NOT OPENSSL_FOUND)
+    message(STATUS "libcurl or OpenSSL not found, skipping the alexa plugin")
+    list(REMOVE_ITEM PLUGIN_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/alexa.cpp")
+endif()
+
 # faulty.cpp exists only to drive the loader's error handling from the
 # tests; it must never end up on a target
 if(NOT TESTING)
@@ -80,6 +86,10 @@ foreach(SOURCE_FILE ${PLUGIN_SOURCES})
 
     if(PLUGIN_NAME STREQUAL "telegram")
         target_link_libraries(${PLUGIN_NAME} PRIVATE CURL::libcurl)
+    endif()
+
+    if(PLUGIN_NAME STREQUAL "alexa")
+        target_link_libraries(${PLUGIN_NAME} PRIVATE CURL::libcurl OpenSSL::Crypto)
     endif()
 
     #  Direct the compilation output to build-native/bin/
