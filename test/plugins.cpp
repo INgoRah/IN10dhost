@@ -448,7 +448,7 @@ TEST_F(PluginsTest, JsEngineDs2408Calls)
 	};
 	LogLevel lvl = logger.get_level();
 	// pin_switch() dispatches ACT_DEV_CHANGE back into the engine,
-	// which drops it as re-entrant and says so
+	// which delivers it once the handler is done
 	logger.set_level(LogLevel::NONE);
 	int ret = plugins.action(ACT_PERIODIC_SECOND, 0, &data);
 	logger.set_level(lvl);
@@ -2461,6 +2461,72 @@ TEST_F(PluginsTest, JsEngineFileReadConfigSet)
 	std::filesystem::remove_all(dir);
 }
 
+// a script switches a pin: the change the device reports back at once
+// reaches all scripts right after the handler, instead of being lost
+TEST_F(PluginsTest, JsEngineDeferredChange)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "built without quickjs";
+
+	ow.init();
+	ow.update_device(1, "29.0701F8FE6677F4");
+	ow.update_data();
+	ow.begin();
+	ds2408* dev = (ds2408*)ow.find(0x290701F8FE6677F4);
+	ASSERT_NE(dev, nullptr);
+	dev->cfg[CFG_PIN_ID + 2] = CFG_OUT_LOW;
+	dev->cfg[CFG_PIN_ID + 3] = CFG_OUT_LOW;
+	dev->data[PIO_OUT] = 0xff;
+	std::string dir = (std::filesystem::current_path() / "js_def").string();
+	std::filesystem::create_directories(dir);
+	std::string a = dir + "/a.js", b = dir + "/b.js";
+	// a switches pin 2 on a second tick; with "loop" it switches pin 3
+	// on every change, which would never end
+	write_js(R"JS(
+		var loop = false, n = 0;
+		ow.file_add("js/a", 8);
+		function onWrite(p, d) { loop = d == "loop"; return true; }
+		function onRead(p) { return String(n); }
+		function onAction(code, val, data) {
+			if (code == 4 && !loop && n++ == 0)
+				ow.pin_switch("29.0701F8FE6677F4", 2, ow.ON);
+			if (code == 8 && loop)
+				ow.pin_switch("29.0701F8FE6677F4", 3, (n++ % 2) ? ow.ON : ow.OFF);
+			return 0;
+		}
+	)JS", a);
+	// b only counts the changes it gets
+	write_js(R"JS(
+		var changes = 0;
+		ow.file_add("js/b", 8);
+		function onRead(p) { return String(changes); }
+		function onAction(code, val, data) {
+			if (code == 8 && data && data.rom == "29.0701F8FE6677F4")
+				changes++;
+			return 0;
+		}
+	)JS", b);
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ a, b }) } } } });
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::NONE);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(dev->data[PIO_OUT] & (1 << 2), 0);
+	EXPECT_EQ(read_file("js/b"), "1");
+
+	// switching on every change: stopped after a bound, not forever
+	EXPECT_EQ(plugins.file_write("js/a", "loop", 4), 4);
+	ActionEvent ev{ ACT_DEV_CHANGE, 0, nullptr };
+	json d = { { "rom", "29.0701F8FE6677F4" } };
+	ev.data = &d;
+	plugins.action(ev.code, ev.val, ev.data);
+	int changes = std::stoi(read_file("js/b"));
+	EXPECT_GT(changes, 10);
+	EXPECT_LT(changes, 100);
+	logger.set_level(lvl);
+	plugins.cleanup();
+	std::filesystem::remove_all(dir);
+}
+
 // the owSlave switched an output itself (its own button or timer): the
 // register read tells it like a switch of ours, as ACT_DEV_CHANGE
 TEST_F(PluginsTest, Ds2408DeviceSwitched)
@@ -3080,4 +3146,60 @@ TEST_F(PluginsTest, TelegramReceive)
 
 	logger.set_level(lvl);
 	plugins.cleanup();
+}
+
+// the Logs tab: daily reports from a directory, the journal from
+// journalctl (here a script that prints its arguments)
+TEST_F(PluginsTest, WebLogs)
+{
+	if (!web_available())
+		GTEST_SKIP() << "no web plugin";
+	auto dir = std::filesystem::temp_directory_path() / "in10d-web-logs";
+	std::filesystem::remove_all(dir);
+	std::filesystem::create_directories(dir / "reports");
+	std::ofstream(dir / "reports" / "2026-12-09.txt") << "old report\n";
+	std::ofstream(dir / "reports" / "2026-12-10.txt") << "IN10d Summary 2026-12-10\n\nall fine\n";
+	std::ofstream(dir / "reports" / "notes.txt") << "not a report\n";
+	auto jc = dir / "journalctl";
+	std::ofstream(jc) << "#!/bin/sh\necho \"args: $*\"\necho 'Dec 10 in10dfs[1]: line'\n";
+	std::filesystem::permissions(jc, std::filesystem::perms::owner_all);
+
+	json conf{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
+		{ "reports", (dir / "reports").string() }, { "journalctl", jc.string() } } } };
+	plugins.load(conf);
+
+	auto [st, body] = http("GET", "/api/logs");
+	ASSERT_EQ(st, 200);
+	EXPECT_EQ(json::parse(body)["reports"], json({ "2026-12-10", "2026-12-09" })) << body;
+	// the newest by default, or one by date
+	std::tie(st, body) = http("GET", "/api/logs/report");
+	EXPECT_EQ(st, 200);
+	EXPECT_EQ(body, "IN10d Summary 2026-12-10\n\nall fine\n");
+	std::tie(st, body) = http("GET", "/api/logs/report/2026-12-09");
+	EXPECT_EQ(body, "old report\n");
+	EXPECT_EQ(http("GET", "/api/logs/report/2026-12-01").first, 404);
+	EXPECT_EQ(http("GET", "/api/logs/report/..%2Fx").first, 400);
+	EXPECT_EQ(http("GET", "/api/logs/report/notes").first, 400);
+
+	std::tie(st, body) = http("GET", "/api/logs/journal/yesterday");
+	EXPECT_EQ(st, 200);
+	EXPECT_EQ(body, "args: --no-pager -o short-iso --since yesterday --until today\nDec 10 in10dfs[1]: line\n");
+	std::tie(st, body) = http("GET", "/api/logs/journal/today");
+	EXPECT_EQ(body, "args: --no-pager -o short-iso --since today\nDec 10 in10dfs[1]: line\n");
+	EXPECT_EQ(http("GET", "/api/logs/journal/last-week").first, 404);
+
+	// no journalctl
+	conf["web"]["journalctl"] = (dir / "missing").string();
+	plugins.cleanup();
+	plugins.load(conf);
+	EXPECT_EQ(http("GET", "/api/logs/journal/today").first, 503);
+	// switched off
+	conf["web"]["logs"] = false;
+	plugins.cleanup();
+	plugins.load(conf);
+	EXPECT_EQ(http("GET", "/api/logs").first, 404);
+	EXPECT_EQ(http("GET", "/api/logs/report").first, 404);
+
+	plugins.cleanup();
+	std::filesystem::remove_all(dir);
 }

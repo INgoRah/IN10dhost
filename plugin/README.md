@@ -505,7 +505,7 @@ A small web page for phone and desktop: a card per room with its
 lights, heating and other outputs to switch (a slider 0..100 % for a
 PWM output), its inputs (motion, contacts), its temperature and
 humidity, plus "all lights off". Two
-tabs: "Home" for the whole house, "Rooms" for the room cards (the tab
+tabs (more: "Devices" and "Logs", below): "Home" for the whole house, "Rooms" for the room cards (the tab
 is kept in the address, `#rooms`). Home shows:
 
 - the weather, with [weather.js](weather.js) running: the temperature
@@ -567,6 +567,32 @@ function onRead(path) {
 
 [fritzbox.js](fritzbox.js) shows the network with the WLAN switch, the
 people and the watched devices there.
+
+### Logs tab
+
+The "Logs" tab shows the newest daily report (an older one from the
+list), the system journal of yesterday and of today so far, with a
+filter for lines. They are plain text, so they can be fetched with
+`curl` as well, e.g. by a script that has them read by a tool:
+
+| Path | Text |
+|---|---|
+| `GET /api/logs` | `{"reports": ["2026-12-10", ...]}`, newest first |
+| `GET /api/logs/report` | the newest daily report |
+| `GET /api/logs/report/2026-12-09` | the report of that date |
+| `GET /api/logs/journal/yesterday` | `journalctl --since yesterday --until today` |
+| `GET /api/logs/journal/today` | `journalctl --since today` |
+
+The reports are the files `<date>.txt` in `reports`
+(`/var/lib/in10dfs/reports`), which daily-report.py writes. A journal
+longer than 4 MB is cut to its end; journalctl gets 15 s, the page
+waits for it meanwhile. The journal holds everything the system logs,
+so it is readable by anyone who may open the page: set `auth`, or
+`"logs": false` to switch the tab off.
+
+```json
+"web": { "logs": true, "reports": "/var/lib/in10dfs/reports", "journalctl": "journalctl" }
+```
 
 ### HTTPS
 
