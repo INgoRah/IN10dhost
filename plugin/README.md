@@ -134,6 +134,7 @@ Available to scripts:
 | `ow.notify_photo(url[, caption])` | short for `ow.file_write("telegram/photo", url + "\n" + caption)`: the telegram plugin downloads the picture at `url` (e.g. a camera snapshot) and sends it with the optional caption; if the download fails the caption goes out as text. `false` if telegram is not loaded or set up |
 | `ow.sleep(ms)` | wait 0..100 ms, e.g. for a pulse between two calls; counts towards the 200 ms limit |
 | `ow.temp(rom)` | read a ds1820 temperature, `null` if that rom is not one |
+| `ow.temps()` | every temperature sensor as last read, without bus access: `[{rom, name, room, temp, hum, stale, window}, ...]`; `temp` `null` without a good reading, `hum` `null` for a sensor without humidity, `window` true while it sees an open window |
 | `ow.volt(rom, channel)` | read a cached ds2450 voltage |
 | `ow.pins([role])` | the pins with that role (`"light"`, ...), or with any role, as `[{rom, pin, name, role, room, output, on}, ...]` |
 | `ow.role_switch(role, on)` | switch every output with that role on (`true`/`ow.ON`) or off, true when all of them switched |
@@ -286,6 +287,40 @@ forever.
   Writing 1 to `presence/run` runs it now, 0 stops it. `status/presence`
   and the web card show the next run, the last and what was skipped
   (events `presence run=...`, `presence skip=<time> reason=...`)
+
+- [heating.js](heating.js): the heating per room, offline. Each room
+  has a sensor, its relays and a profile of temperatures for workdays
+  and for weekends (public holidays of `holiday_state` and `days_off`
+  count as weekend days): `{"05:00": 21, "08:00": 20, "22:30": 18}`,
+  each from its time on, before the first one the last of the day
+  before. On below target - `hysteresis` (0.2 K), off at target +
+  it, each state kept `min_switch` minutes (5) at least, on at most
+  `max_on` minutes (240) in a row, then a `pause` (20). A warmer zone
+  starts `preheat` minutes (30) early. Less: `away_decrease` (2 K)
+  while `fritzbox/home` is 0 for `away_after` minutes (30), but only
+  within `presence_day` (08:00-22:00) - at night everybody sleeps, and
+  the morning warms up as the profile says; `vacation_decrease` (4 K)
+  while `heating/vacation` (or `presence/vacation`) is 1; never below
+  `frost` (12 °C). An open window switches the room off: the
+  sensor's detection, and the room's `windows` - contacts
+  `{"rom": "29.0B01F4FE66779B", "pin": 5, "open": 1, "delay": 60}`
+  (open at that input level for `delay` seconds, so walking through a
+  door does not count; the pin needs a role) or more sensors by ROM;
+  event `heating room=... window=1 by=<names>`. `heating/<room>/boost`: write `60` or `90 3` for that
+  many minutes and K more (`boost` option: 2 K, 60 min for a `1`),
+  `0` ends it. A relay with a `factor` (e.g. 0.8
+  for a second radiator of the room) is on that part of each `cycle`
+  (10 min) while the room heats. `mode`: `shadow` (default) decides
+  and logs but switches nothing, to run next to another control until
+  trusted; `on` switches; `off` keeps all off; `heating/mode` changes
+  it, kept in the options. Files `heating/<room>/target`,
+  `status/heating`, `heating/state` (JSON for the web page's Heating
+  tab, see [Heating tab](#heating-tab)); events
+  `heating room=... on=1 temp=... target=... why=...` and `heating
+  room=... target=... why=...` (why: profile, preheat, boost, away,
+  vacation, frost, window, max_on, sensor, mode). The options are at
+  the top of the script; every one but `rooms` and `mode` can be set
+  per room as well
 
 Running scripts needs `libqjs0` installed on the target (it is in
 `trixie-backports` for Debian 13). Without quickjs at build time the
@@ -573,6 +608,26 @@ function onRead(path) {
 [fritzbox.js](fritzbox.js) shows the network with the WLAN switch, the
 people and the watched devices there.
 
+### Heating tab
+
+With [heating.js](heating.js) running, the "Heating" tab shows its
+`heating/state`, read every 5 seconds:
+
+- the mode (Off / Shadow / On, switching to On asks first: only one
+  control may drive the relays), today's day type, the presence from
+  `fritzbox/home`, the vacation switch;
+- per room the temperature and humidity, the target and why (profile,
+  preheating, boost, nobody home, window open, ...), whether it heats
+  and since when, the minutes on today (what it would have been in
+  shadow mode), each relay (in shadow mode what it would be and what
+  it is), the next zone and today's profile as a bar over the day;
+- boost buttons (+K for 30 min, 1 h, 2 h; the room's `boost` kelvin)
+  and, while one runs, the minutes left and "End boost".
+
+The profiles are set in the options, not on the page. The page writes
+text only to the files the state names in its `controls`, below
+`heating/` only.
+
 ### Logs tab
 
 The "Logs" tab shows the newest daily report (an older one from the
@@ -648,11 +703,11 @@ The API, for anything else that wants it:
 
 | request | |
 |---|---|
-| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}, "panels": [{"id", "title", "order", "rows"}]}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js |
+| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}, "panels": [{"id", "title", "order", "rows"}], "heating": {...}}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js, `heating` is `heating/state` of heating.js (null without) |
 | `GET /api/events` | the same as server-sent events, on every change |
 | `POST /api/pin` | `{"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}`, outputs with a role only; a PWM output also `{"rom": ..., "pin": 3, "level": 40}` (0..100) |
 | `POST /api/role` | `{"role": "light", "on": false}`, every output of that role |
-| `POST /api/file` | `{"path": "fritzbox/wlan", "value": false}`, the switch of a card; 403 for a file no card names |
+| `POST /api/file` | `{"path": "fritzbox/wlan", "value": false}`, the switch of a card; `{"path": "heating/buero/boost", "value": "60 2"}`, text (32 characters at most) for a file `heating/state` names as a control; 403 for any other file |
 
 The page is [web/index.html](../web/index.html), no framework; any
 other file in `root` is served as well. With its

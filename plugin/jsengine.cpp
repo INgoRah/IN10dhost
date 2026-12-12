@@ -36,6 +36,10 @@
  *   ow.sleep(ms)             wait 0..100 ms, e.g. for a pulse; counts
  *                            towards the callback's time limit
  *   ow.temp(rom)             read a ds1820 temperature, null if not one
+ *   ow.temps()               every temperature sensor as last read, no
+ *                            bus access: [{rom, name, room, temp (null
+ *                            without a good reading), hum (null without
+ *                            one), stale, window}, ...]
  *   ow.volt(rom, channel)    read a cached ds2450 voltage
  *   ow.pins([role])          the pins with that role ("light", ...), or
  *                            with any role: [{rom, pin, name, role,
@@ -529,6 +533,28 @@ private:
 			JS_SetPropertyUint32(ctx, arr, i++, o);
 		}
 
+		return arr;
+	}
+
+	static JSValue js_temps(JSContext* ctx, JSValueConst, int, JSValueConst*)
+	{
+		JsEngine* self = engine_of(ctx);
+		JSValue arr = JS_NewArray(ctx);
+
+		if (self == nullptr || self->devices == nullptr)
+			return arr;
+		uint32_t i = 0;
+		for (const auto& t : self->devices->temps()) {
+			JSValue o = JS_NewObject(ctx);
+			JS_SetPropertyStr(ctx, o, "rom", JS_NewString(ctx, t.rom.c_str()));
+			JS_SetPropertyStr(ctx, o, "name", JS_NewString(ctx, t.name.c_str()));
+			JS_SetPropertyStr(ctx, o, "room", JS_NewString(ctx, t.room.c_str()));
+			JS_SetPropertyStr(ctx, o, "temp", t.ok ? JS_NewFloat64(ctx, t.temp) : JS_NULL);
+			JS_SetPropertyStr(ctx, o, "hum", t.hum >= 0 ? JS_NewInt32(ctx, t.hum) : JS_NULL);
+			JS_SetPropertyStr(ctx, o, "stale", JS_NewBool(ctx, t.stale));
+			JS_SetPropertyStr(ctx, o, "window", JS_NewBool(ctx, t.window));
+			JS_SetPropertyUint32(ctx, arr, i++, o);
+		}
 		return arr;
 	}
 
@@ -1328,6 +1354,8 @@ private:
 			JS_NewCFunction(ctx, js_volt, "volt", 2));
 		JS_SetPropertyStr(ctx, owobj, "pins",
 			JS_NewCFunction(ctx, js_pins, "pins", 1));
+		JS_SetPropertyStr(ctx, owobj, "temps",
+			JS_NewCFunction(ctx, js_temps, "temps", 0));
 		JS_SetPropertyStr(ctx, owobj, "role_switch",
 			JS_NewCFunction(ctx, js_role_switch, "role_switch", 2));
 		JS_SetPropertyStr(ctx, owobj, "dark_set",

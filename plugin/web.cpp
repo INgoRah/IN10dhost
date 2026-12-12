@@ -10,14 +10,18 @@
  *
  *   GET  /                 the page, files from "root"
  *   GET  /api/state        rooms, outputs, inputs, temperatures and humidity,
- *                          the power meters, and the weather when weather.js
- *                          runs (status/weather)
+ *                          the power meters, the weather when weather.js
+ *                          runs (status/weather), the heating when
+ *                          heating.js runs (heating/state)
  *   GET  /api/events       the same as server-sent events, on every change
  *   POST /api/pin          {"rom": "29.0701F8FE6677F4", "pin": 2, "on": true},
  *                          a PWM output also {"rom", "pin", "level": 0..100}
  *   POST /api/role         {"role": "light", "on": false}
  *   POST /api/file         {"path": "fritzbox/wlan", "value": false}, the
- *                          switch of a panel (below), nothing else
+ *                          switch of a panel (below), nothing else;
+ *                          {"path": "heating/buero/boost", "value": "60"},
+ *                          text for a file named in the "controls" of
+ *                          heating/state, below heating/ only
  *   GET  /api/logs         {"reports": ["2026-12-10", ...], newest first}
  *   GET  /api/logs/report[/<YYYY-MM-DD>]
  *                          a daily report as text, the newest by default
@@ -123,6 +127,10 @@ constexpr int PING_S = 25;
 // the panels of web/ files: how often they are read, the most of one
 constexpr int PANEL_S = 2;
 constexpr size_t PANEL_MAX = 16384;
+// heating/state of heating.js, read every HEAT_S seconds
+constexpr int HEAT_S = 5;
+// the longest text a control may write
+constexpr size_t CONTROL_MAX = 32;
 constexpr size_t MAX_EVENT_CLIENTS = 16;
 // a log is cut to its last part beyond this
 constexpr size_t LOG_MAX = 4 * 1024 * 1024;
@@ -314,6 +322,10 @@ private:
 	json panels = json::array();
 	std::set<std::string> switches;
 	std::vector<std::pair<std::string, std::string>> writes;
+	/* heating/state of heating.js, null without, and the files the page
+	   may write text to */
+	json heating;
+	std::set<std::string> controls;
 
 	/* --- the state --- */
 
@@ -381,6 +393,7 @@ private:
 		std::lock_guard<std::mutex> lk(wx_mtx);
 		state["weather"] = weather;
 		state["panels"] = panels;
+		state["heating"] = heating;
 		return state;
 	}
 
@@ -1275,18 +1288,26 @@ public:
 	/* a panel's switch: only a file one of them has, written in action() */
 	std::string set_file(const json& j)
 	{
-		std::string path;
+		std::string path, text;
 		bool on = false;
 
-		if (!get(j, "path", path) || !get(j, "value", on))
+		if (!get(j, "path", path))
+			return error(400, "Bad Request");
+		bool is_text = get(j, "value", text);
+		if (!is_text && !get(j, "value", on))
+			return error(400, "Bad Request");
+		if (is_text && (text.empty() || text.size() > CONTROL_MAX
+				|| std::any_of(text.begin(), text.end(), [](char c) { return (unsigned char)c < ' '; })))
 			return error(400, "Bad Request");
 		std::lock_guard<std::mutex> lk(wx_mtx);
-		if (!switches.count(path))
+		if (is_text ? !controls.count(path) : !switches.count(path))
 			return error(403, "Forbidden");
 		if (writes.size() >= 16)
 			return error(503, "Service Unavailable");
-		writes.emplace_back(path, on ? "1" : "0");
-		logger->info(std::format("web: {} {}", path, on ? 1 : 0));
+		if (!is_text)
+			text = on ? "1" : "0";
+		logger->info(std::format("web: {} {}", path, text));
+		writes.emplace_back(std::move(path), std::move(text));
 		return json_reply(json{ { "ok", true } });
 	}
 
@@ -1392,6 +1413,33 @@ public:
 		}
 	}
 
+	/* heating/state, and the controls it names: below heating/ only,
+	   the page must not reach any other file through it */
+	void read_heating()
+	{
+		std::vector<char> buf(PANEL_MAX);
+		int n = files->file_read("heating/state", buf.data(), buf.size());
+		json h = n > 0 ? json::parse(std::string(buf.data(), (size_t)n), nullptr, false) : json(nullptr);
+		std::set<std::string> ctl;
+		if (!h.is_object())
+			h = nullptr;
+		else {
+			auto it = h.find("controls");
+			if (it != h.end() && it->is_array())
+				for (const auto& c : *it)
+					if (c.is_string() && c.get_ref<const std::string&>().starts_with("heating/")
+						&& c.get_ref<const std::string&>().find("..") == std::string::npos)
+						ctl.insert(c.get<std::string>());
+			h.erase("controls");
+		}
+		std::lock_guard<std::mutex> lk(wx_mtx);
+		controls = std::move(ctl);
+		if (h != heating) {
+			heating = std::move(h);
+			dirty = true;
+		}
+	}
+
 	int action(const ActionEvent& ev) override
 	{
 		switch (ev.code) {
@@ -1401,14 +1449,22 @@ public:
 			// weather.js changes it a few times a day at most
 			if (wx_tick % 600 == 0)
 				read_weather();
-			if (do_writes() || wx_tick % PANEL_S == 0)
+			if (do_writes()) {
 				read_panels();
+				read_heating();
+			} else {
+				if (wx_tick % PANEL_S == 0)
+					read_panels();
+				if (wx_tick % HEAT_S == 0)
+					read_heating();
+			}
 			wx_tick++;
 			return 0;
 		case ACT_READY:
 			if (files) {
 				read_weather();
 				read_panels();
+				read_heating();
 			}
 			dirty = true;
 			return 0;

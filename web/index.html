@@ -81,6 +81,28 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 .stale { opacity: .5; }
 #err { display: none; margin: 1rem; padding: .75rem 1rem; border-radius: .5rem; background: var(--heat); color: #fff; }
 .empty { color: var(--muted); padding: 2rem 1rem; }
+/* heating */
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: .5rem; overflow: hidden; }
+.seg button { font: inherit; border: 0; padding: .35rem .7rem; background: var(--bg); color: var(--fg); cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--heat); color: #fff; font-weight: 600; }
+.seg button.shadow[aria-pressed="true"] { background: var(--muted); }
+.heat .tg { display: flex; align-items: baseline; gap: .5rem; margin: .1rem 0 .4rem; }
+.heat .tg b { font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.badge { display: inline-block; padding: .05rem .45rem; border-radius: .6rem; font-size: .8rem;
+	background: var(--bg); border: 1px solid var(--line); color: var(--muted); }
+.badge.hot { background: var(--heat); border-color: var(--heat); color: #fff; }
+.badge.warn { background: var(--on); border-color: var(--on); color: #fff; }
+.tl { position: relative; display: flex; height: 1.6rem; margin: .6rem 0 .1rem; border-radius: .35rem; overflow: hidden; }
+.tl div { display: flex; align-items: center; justify-content: center; font-size: .75rem; color: #fff;
+	overflow: hidden; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tl .now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--fg); }
+.tlx { display: flex; justify-content: space-between; color: var(--muted); font-size: .7rem; }
+.btns { display: flex; flex-wrap: wrap; gap: .4rem; padding: .5rem 0 0; border-top: 1px solid var(--line); margin-top: .5rem; }
+.btns button { font: inherit; font-size: .9rem; padding: .3rem .7rem; border-radius: .5rem;
+	border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
+.btns button.end { border-color: var(--heat); color: var(--heat); }
+.btns button:disabled { opacity: .5; }
 .weather .now { display: flex; align-items: center; gap: .75rem; margin: .25rem 0 .75rem; }
 .weather .sky { font-size: 2.6rem; line-height: 1; }
 .weather .temp { font-size: 2.4rem; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -99,6 +121,7 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 	<nav role="tablist">
 		<button class="tab" role="tab" data-tab="home" type="button">Home</button>
 		<button class="tab" role="tab" data-tab="rooms" type="button">Rooms</button>
+		<button class="tab" role="tab" data-tab="heating" type="button" id="heattab" hidden>Heating</button>
 		<button class="tab" role="tab" data-tab="devices" type="button" id="devtab" hidden>Devices</button>
 		<button class="tab" role="tab" data-tab="logs" type="button" id="logtab" hidden>Logs</button>
 	</nav>
@@ -107,6 +130,7 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 <div id="err"></div>
 <main id="home" role="tabpanel"><p class="empty">Loading…</p></main>
 <main id="rooms" role="tabpanel" hidden></main>
+<main id="heating" role="tabpanel" hidden></main>
 <main id="devices" role="tabpanel" hidden></main>
 <main id="logs" role="tabpanel" hidden>
 	<div class="bar">
@@ -128,6 +152,8 @@ const $rooms = document.getElementById("rooms");
 const $home = document.getElementById("home");
 const $devices = document.getElementById("devices");
 const $devtab = document.getElementById("devtab");
+const $heating = document.getElementById("heating");
+const $heattab = document.getElementById("heattab");
 const $conn = document.getElementById("conn");
 const $err = document.getElementById("err");
 
@@ -362,6 +388,152 @@ function panelCard(p) {
 	return card;
 }
 
+// --- heating: heating/state of heating.js ---
+
+const WHY = { profile: "profile", preheat: "preheating", boost: "boost", away: "nobody home",
+	vacation: "vacation", frost: "frost guard", window: "window open", max_on: "max on-time pause",
+	sensor: "no sensor value", mode: "heating off" };
+
+function setFile(path, value, btn) {
+	if (btn) btn.disabled = true;
+	post("/api/file", { path: path, value: String(value) });
+}
+
+function heatHead(h) {
+	const card = el("section", "room heat");
+	card.append(el("h2", null, "Heating"));
+	const seg = el("div", "seg");
+	for (const [m, label] of [["off", "Off"], ["shadow", "Shadow"], ["on", "On"]]) {
+		const b = el("button", m, label);
+		b.type = "button";
+		b.setAttribute("aria-pressed", h.mode === m);
+		b.onclick = () => {
+			if (h.mode === m) return;
+			if (m === "on" && !confirm("heating.js switches the relays from now on. Only one control may drive them - is the other one stopped?"))
+				return;
+			setFile("heating/mode", m, b);
+		};
+		seg.append(b);
+	}
+	const row = el("div", "row");
+	row.append(el("span", "n", "Mode"), seg);
+	card.append(row);
+	if (h.mode === "shadow")
+		card.append(el("p", "sub", "Shadow: decides and logs, switches nothing."));
+	const day = el("div", "row");
+	day.append(el("span", "n", "Today"), el("span", "v", h.day === "weekend" ? "weekend / holiday" : "workday"));
+	card.append(day);
+	const pres = el("div", "row" + (h.home === 0 ? "" : " on"));
+	pres.append(el("span", "n", "Presence"), el("span", "v",
+		h.home === 1 ? "home" : h.home === 0 ? "away" + (h.away_since ? " since " + h.away_since : "") : "unknown"));
+	pres.append(el("span", "dot"));
+	card.append(pres);
+	const vac = el("div", "row" + (h.vacation ? " on heating" : ""));
+	vac.append(el("span", "n", "Vacation"));
+	if (h.vacation_other) vac.append(el("span", "v", "on (presence)"));
+	const sw = el("button", "sw");
+	sw.type = "button";
+	sw.setAttribute("role", "switch");
+	sw.setAttribute("aria-checked", !!h.vacation);
+	sw.setAttribute("aria-label", "Vacation");
+	sw.onclick = () => { sw.disabled = true; vac.classList.toggle("on"); setFile("heating/vacation", h.vacation ? 0 : 1); };
+	vac.append(sw);
+	card.append(vac);
+	return card;
+}
+
+// a temperature as a colour: blue cool to red warm
+function tempColor(t) {
+	const f = Math.max(0, Math.min(1, (t - 15) / 8));
+	return "hsl(" + Math.round(210 - 210 * f) + " 70% 45%)";
+}
+
+function minOf(hhmm) {
+	const p = hhmm.split(":");
+	return +p[0] * 60 + +p[1];
+}
+
+// today's profile as a bar over the day, with a mark for now
+function timeline(r) {
+	const tl = el("div", "tl");
+	let parts = [], at = 0, t = r.start;
+	for (const [hm, zt] of r.zones) {
+		const m = minOf(hm);
+		if (m > at && t !== null) parts.push([at, m, t]);
+		at = m; t = zt;
+	}
+	if (t !== null) parts.push([at, 1440, t]);
+	for (const [a, b, zt] of parts) {
+		const d = el("div", null, b - a >= 120 ? zt + "°" : "");
+		d.style.flex = String(b - a);
+		d.style.background = tempColor(zt);
+		d.title = String(Math.floor(a / 60)).padStart(2, "0") + ":" + String(a % 60).padStart(2, "0") + " " + zt + " °C";
+		tl.append(d);
+	}
+	const now = new Date();
+	const mark = el("span", "now");
+	mark.style.left = ((now.getHours() * 60 + now.getMinutes()) / 14.4) + "%";
+	tl.append(mark);
+	const axis = el("div", "tlx");
+	for (const h of ["0", "6", "12", "18", "24"]) axis.append(el("span", null, h));
+	return [tl, axis];
+}
+
+function heatRoom(h, r) {
+	const card = el("section", "room heat");
+	const hd = el("h2", null, r.name);
+	hd.append(el("span", "t", fmtTemp(r.temp)));
+	if (r.hum !== null && r.hum !== undefined) hd.append(el("span", "h", "💧 " + fmtHum(r.hum)));
+	card.append(hd);
+	const tg = el("div", "tg");
+	tg.append(el("span", "sub", "target"), el("b", null, fmtTemp(r.target)));
+	const why = el("span", "badge" + (r.why === "boost" || r.why === "preheat" ? " hot"
+		: r.why === "window" || r.why === "sensor" || r.why === "max_on" ? " warn" : ""), WHY[r.why] || r.why);
+	tg.append(why);
+	if (r.window) tg.append(el("span", "badge warn", "🪟 " + ((r.windows || []).join(", ") || "open")));
+	card.append(tg);
+	const st = el("div", "row" + (r.on ? " on heating" : ""));
+	st.append(el("span", "ic", "🔥"), el("span", "n", r.on ? "heating" + (r.since ? " since " + r.since : "")
+		: "not heating" + (r.since ? " since " + r.since : "")), el("span", "v", r.on_today + " min today"));
+	card.append(st);
+	for (const x of r.relays) {
+		const on = h.mode === "on" ? !!x.on : x.want;
+		const row = el("div", "row" + (on ? " on" : ""));
+		row.append(el("span", "dot"), el("span", "n", x.name + (x.factor < 1 ? " (" + Math.round(x.factor * 100) + " %)" : "")),
+			el("span", "v", h.mode === "on" ? (x.on === null ? "?" : x.on ? "on" : "off")
+				: (x.want ? "would be on" : "would be off") + (x.on === null ? "" : ", is " + (x.on ? "on" : "off"))));
+		card.append(row);
+	}
+	if (r.next) card.append(el("p", "sub", "next: " + r.next.time + " → " + r.next.t + " °C"));
+	card.append(...timeline(r));
+	const btns = el("div", "btns");
+	if (r.boost_min > 0) {
+		btns.append(el("span", "badge hot", "boost +" + r.boost_k + " K, " + r.boost_min + " min left"));
+		const end = el("button", "end", "End boost");
+		end.type = "button";
+		end.onclick = () => setFile("heating/" + r.name + "/boost", 0, end);
+		btns.append(end);
+	}
+	for (const m of [30, 60, 120]) {
+		const b = el("button", null, "+" + r.boost_k + " K " + (m < 60 ? m + " min" : m / 60 + " h"));
+		b.type = "button";
+		b.onclick = () => setFile("heating/" + r.name + "/boost", m + " " + r.boost_k, b);
+		btns.append(b);
+	}
+	card.append(btns);
+	return card;
+}
+
+function renderHeating(h) {
+	$heattab.hidden = !h;
+	if (!h) {
+		$heating.replaceChildren();
+		return;
+	}
+	$heating.replaceChildren(heatHead(h), ...h.rooms.map(r => heatRoom(h, r)));
+	if (location.hash === "#heating") showTab();
+}
+
 // while a slider is moved, updates wait: a new card would take it away
 let dragging = false;
 let pending = null;
@@ -378,6 +550,7 @@ function render(state) {
 	const panels = state.panels || [];
 	$devtab.hidden = !panels.length;
 	$devices.replaceChildren(...panels.map(panelCard));
+	renderHeating(state.heating);
 	// opened on #devices: the tab is there once the first state is
 	if (location.hash === "#devices") showTab();
 	$rooms.replaceChildren();
@@ -485,11 +658,13 @@ $logfilter.oninput = showLog;
 function showTab() {
 	let tab = location.hash.slice(1);
 	if (tab === "devices" && $devtab.hidden) tab = "home";
+	if (tab === "heating" && $heattab.hidden) tab = "home";
 	if (tab === "logs" && $logtab.hidden) tab = "home";
-	if (tab !== "rooms" && tab !== "devices" && tab !== "logs") tab = "home";
+	if (tab !== "rooms" && tab !== "devices" && tab !== "logs" && tab !== "heating") tab = "home";
 	$home.hidden = tab !== "home";
 	$rooms.hidden = tab !== "rooms";
 	$devices.hidden = tab !== "devices";
+	$heating.hidden = tab !== "heating";
 	if ($logs.hidden && tab === "logs" && !logText) loadLog(logWhich);
 	$logs.hidden = tab !== "logs";
 	for (const b of document.querySelectorAll("nav .tab"))
