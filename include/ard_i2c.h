@@ -17,6 +17,20 @@ class Ard_i2c : public OwDev{
 		int power = 0;
 		int mode = 0;
 		int power_total = 0;
+		// energy per hour and per day: power_total at the start of
+		// the running hour/day, and which hour/day that is ("YYYY-MM-DD"
+		// and "YYYY-MM-DDTHH", local time); saved with the config, so a
+		// restart within the hour/day does not cut it short
+		std::string hour_key, day_key;
+		int hour_start = -1, day_start = -1;
+		// Wh of the last complete hour/day, -1 before the first
+		int last_hour_wh = -1, last_day_wh = -1;
+		// the running hour/day began before in10dfs ran: less counted
+		bool hour_partial = false, day_partial = false;
+		// energy_tick() ran since the start
+		bool ticked = false;
+		// when the config was saved last (in10dfs stopped), 0 unknown
+		long long saved_at = 0;
 		// timestamp of the last power-meter impulse, used to turn the
 		// interval between impulses into an estimated wattage
 		HrClock::time_point last_imp{};
@@ -42,6 +56,8 @@ class Ard_i2c : public OwDev{
 		bool meter_get(int& w, int& total) const;
 	private:
 		int r_pow_total(char* buf, size_t size, bool uncached, int idx);
+		int r_last_hour(char* buf, size_t size, bool uncached, int idx);
+		int r_last_day(char* buf, size_t size, bool uncached, int idx);
 		int w_pow_total(const char* buf, size_t size, int idx);
 		int w_test(const char* buf, size_t size, int idx);
 		int r_int_min(char* buf, size_t size, bool uncached, int idx);
@@ -82,4 +98,9 @@ class Ard_i2c : public OwDev{
 		void events(int fd, OwDevices* ow);
 #endif
 		int interrupt();
+		/* Called every second with the local time: at the end of an
+		   hour logs "power hour=<HH> wh=<n> total=<Wh>", at midnight
+		   also "power day=<date> wh=<n> total=<Wh>", and keeps them for
+		   power_last_hour / power_last_day. */
+		void energy_tick(std::time_t now);
 };

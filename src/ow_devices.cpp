@@ -827,6 +827,11 @@ int OwDevices::dev_poll()
 		ds->log_event('3',cnt);
 		// off timers of timed switches, 1 second resolution
 		swHdl.timer_poll();
+		// energy of the hour/day for the power meters
+		std::time_t t = std::time(nullptr);
+		for (auto& dev : cache.devices)
+			if (auto* m = dynamic_cast<Ard_i2c*>(dev.get()); m && !dev->removed)
+				m->energy_tick(t);
 		save_poll(now);
 	}
 	for (auto& dev : cache.devices) {

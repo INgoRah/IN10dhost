@@ -161,10 +161,21 @@ temp dev=Office val=21.44
 - `input`: a press of a button, motion or contact (latch), whether a
   switch acts on it or not. `press`: `short`, `long` (released) or
   `hold` (long, started); `level`: the sensed level read with it.
-- `output`: a plain output switched, by whatever (switch, timer,
-  file system, plugin).
+- `output`: an output switched, by whatever (switch, timer, file
+  system, plugin, or the owSlave itself). A PWM output also has
+  `level` (percent), a dimmed light is `on=1`.
 - `temp`: a DS18x20 reading, at most every 15 minutes, when it moved
   by 0.2 °C since the last one, else hourly.
+- `power`: the electricity the power meter (Arduino) counted, at the
+  end of each hour, `power hour=13 wh=420 total=8651132` for 13:00 to
+  14:00, and at midnight for the day, `power day=2026-12-11 wh=9100
+  total=…`. `partial=1`: in10dfs did not run all of that time (started
+  within it, or was down for more than 2 minutes), so it is less than
+  was used. The last ones can be read from the meter's files
+  `power_last_hour` and `power_last_day` (Wh), e.g.
+  `cat /mnt/1wire/AD.0900F8FF6677E2/power_last_day`; where the running
+  hour and day started is saved with the config, so a restart does not
+  cut them short.
 
 Scripts add their own with `ow.event()`, e.g. `ow.event("presence
 count=2")`.

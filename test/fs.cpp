@@ -1631,6 +1631,82 @@ TEST_F(FsTest, Ds2408ThresholdBrightness) {
 	EXPECT_EQ(r["brightness"], 80);
 }
 
+// the energy per hour and per day, at the turn of the hour/day
+TEST_F(FsTest, ArduinoEnergy) {
+	char buf[32];
+
+	ow.update_device(1, "AD.0900F8FF6677E2");
+	ow.update_data();
+	Ard_i2c* m = (Ard_i2c*)ow.find(1, 9, 0xAD);
+	ASSERT_NE(m, nullptr);
+	m->power_total = 1000;
+	m->hour_key.clear();
+	m->day_key.clear();
+	m->last_hour_wh = m->last_day_wh = -1;
+	m->ticked = false;
+	m->saved_at = 0;
+	// today 22:30 local time
+	std::time_t now = std::time(nullptr);
+	std::tm tm{};
+	localtime_r(&now, &tm);
+	tm.tm_hour = 22;
+	tm.tm_min = 30;
+	tm.tm_sec = 0;
+	tm.tm_isdst = -1;
+	std::time_t t = std::mktime(&tm);
+
+	m->energy_tick(t);
+	EXPECT_TRUE(m->hour_partial);
+	EXPECT_TRUE(m->day_partial);
+	EXPECT_EQ(fs_ops.read("/AD.0900F8FF6677E2/power_last_hour", buf, sizeof(buf), 0, nullptr), -ENODATA);
+
+	// 23:00: the hour since the start, partial
+	m->power_total += 100;
+	m->energy_tick(t + 1800);
+	EXPECT_EQ(m->last_hour_wh, 100);
+	EXPECT_FALSE(m->hour_partial);
+	int n = fs_ops.read("/AD.0900F8FF6677E2/power_last_hour", buf, sizeof(buf), 0, nullptr);
+	EXPECT_EQ(std::string(buf, n > 0 ? n : 0), "100");
+	// within the hour nothing changes
+	m->power_total += 30;
+	m->energy_tick(t + 3000);
+	EXPECT_EQ(m->last_hour_wh, 100);
+
+	// midnight: the last hour and the day (partial, it began before)
+	m->energy_tick(t + 5400 + 1);
+	EXPECT_EQ(m->last_hour_wh, 30);
+	EXPECT_EQ(m->last_day_wh, 130);
+	EXPECT_FALSE(m->day_partial);
+	n = fs_ops.read("/AD.0900F8FF6677E2/power_last_day", buf, sizeof(buf), 0, nullptr);
+	EXPECT_EQ(std::string(buf, n > 0 ? n : 0), "130");
+	// "power" must not claim the new files nor they "power"
+	m->power = 777;
+	n = fs_ops.read("/AD.0900F8FF6677E2/power", buf, sizeof(buf), 0, nullptr);
+	EXPECT_EQ(std::string(buf, n > 0 ? n : 0), "777");
+
+	// a quick restart within the hour: it goes on where it was
+	m->power_total += 40;
+	json j = m->to_json();
+	Ard_i2c r;
+	r.from_json(j);
+	r.saved_at = t + 5400 + 60;
+	r.energy_tick(t + 5400 + 90);
+	EXPECT_FALSE(r.hour_partial);
+	r.power_total += 10;
+	r.energy_tick(t + 9000 + 1);
+	EXPECT_EQ(r.last_hour_wh, 50);
+	EXPECT_EQ(r.last_day_wh, 130);
+
+	// down for an hour: the hour saved is too old to count, the
+	// running one is partial
+	Ard_i2c late;
+	late.from_json(j);
+	late.saved_at = t + 5400 + 60;
+	late.energy_tick(t + 9000 + 3600 + 5);
+	EXPECT_EQ(late.last_hour_wh, 30);
+	EXPECT_TRUE(late.hour_partial);
+}
+
 TEST_F(FsTest, ArduinoPower) {
 	char buf[32];
 	int res;

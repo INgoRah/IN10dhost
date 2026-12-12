@@ -993,7 +993,7 @@ private:
 #else
 	HttpRes http_fetch(const HttpReq& req)
 	{
-		return { req.id, 0, "built without libcurl" };
+		return { req.id, 0, "built without libcurl", "" };
 	}
 #endif
 
