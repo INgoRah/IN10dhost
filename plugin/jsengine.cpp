@@ -237,6 +237,8 @@ private:
 		uint64_t id;
 		long status;
 		std::string body;
+		/* what was asked, for the log: the URL without its query */
+		std::string what;
 	};
 	std::mutex http_mtx;
 	std::condition_variable http_cv;
@@ -939,7 +941,7 @@ private:
 
 	HttpRes http_fetch(const HttpReq& req)
 	{
-		HttpRes res{ req.id, 0, "" };
+		HttpRes res{ req.id, 0, "", "" };
 		CURL* c = curl_easy_init();
 
 		if (c == nullptr) {
@@ -1030,7 +1032,7 @@ private:
 
 	HttpRes probe_run(const HttpReq& req)
 	{
-		HttpRes res{ req.id, 0, "" };
+		HttpRes res{ req.id, 0, "", "" };
 		sockaddr_in to{};
 
 		to.sin_family = AF_INET;
@@ -1181,6 +1183,7 @@ private:
 				http_queue.pop_front();
 			}
 			HttpRes res = req.probe ? probe_run(req) : http_fetch(req);
+			res.what = (req.probe ? "probe " : "") + req.url.substr(0, req.url.find('?'));
 			std::lock_guard<std::mutex> lk(http_mtx);
 			http_done.push_back(std::move(res));
 		}
@@ -1218,7 +1221,8 @@ private:
 				sc->http_cb.erase(it);
 				JSValue argv[2] = { JS_NewInt32(ctx, (int32_t)res.status),
 					JS_NewStringLen(ctx, res.body.data(), res.body.size()) };
-				JSValue r = call_guarded(ctx, cb, JS_UNDEFINED, 2, argv, "http callback");
+				std::string what = "http callback of " + res.what;
+				JSValue r = call_guarded(ctx, cb, JS_UNDEFINED, 2, argv, what.c_str());
 				JS_FreeValue(ctx, r);
 				JS_FreeValue(ctx, argv[0]);
 				JS_FreeValue(ctx, argv[1]);
@@ -1247,8 +1251,11 @@ private:
 		JSValue e = JS_GetException(ctx);
 		const char* msg = JS_ToCString(ctx, e);
 
+		// which script: with several, the message alone does not tell
+		Script* sc = script_of(ctx);
+		std::string name = sc ? std::filesystem::path(sc->path).filename().string() + ": " : "";
 		if (logger)
-			logger->error(std::format("jsengine: {} failed: {}", what, msg ? msg : "?"));
+			logger->error(std::format("jsengine: {}{} failed: {}", name, what, msg ? msg : "?"));
 		if (msg)
 			JS_FreeCString(ctx, msg);
 		JS_FreeValue(ctx, e);
