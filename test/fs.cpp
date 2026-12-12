@@ -3341,6 +3341,35 @@ TEST_F(FsTest, DeviceChangeSentAfterUnlock) {
 	plugins.remove("faulty");
 }
 
+// the window file of a sensor and of its room
+TEST_F(FsTest, Ds1820WindowRoom) {
+	char buf[16];
+	ow.update_device(1, "28.0501FAFE6677A0");
+	ow.update_data();
+	ds1820* dev = (ds1820*)ow.find(1, 5, 0x28);
+	ASSERT_NE(dev, nullptr);
+	dev->room = "attic";
+	int n = fs_ops.read("/28.0501FAFE6677A0/window", buf, sizeof(buf), 0, nullptr);
+	EXPECT_EQ(std::string(buf, n > 0 ? n : 0), "0");
+	n = fs_ops.read("/rooms/attic/window", buf, sizeof(buf), 0, nullptr);
+	EXPECT_EQ(std::string(buf, n > 0 ? n : 0), "0\n");
+	auto rooms = ow.rooms();
+	EXPECT_NE(std::find(rooms.begin(), rooms.end(), "attic"), rooms.end());
+
+	dev->win_open = true;
+	n = fs_ops.read("/28.0501FAFE6677A0/window", buf, sizeof(buf), 0, nullptr);
+	EXPECT_EQ(std::string(buf, n > 0 ? n : 0), "1");
+	n = fs_ops.read("/rooms/attic/window", buf, sizeof(buf), 0, nullptr);
+	EXPECT_EQ(std::string(buf, n > 0 ? n : 0), "1\n");
+	EXPECT_EQ(fs_ops.write("/rooms/attic/window", "0", 1, 0, nullptr), -EPERM);
+	auto temps = ow.temps();
+	auto it = std::find_if(temps.begin(), temps.end(), [](const TempInfo& t) { return t.rom == "28.0501FAFE6677A0"; });
+	ASSERT_NE(it, temps.end());
+	EXPECT_TRUE(it->window);
+	dev->win_open = false;
+	dev->room = "";
+}
+
 TEST_F(FsTest, Ds1820Cfg) {
 	std::vector<std::string> seen;
 	auto record = [](void* buf, const char* name, const struct stat*,

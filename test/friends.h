@@ -21,7 +21,9 @@
 	FRIEND_TEST(DevTest, Ds1820PollConvertThenRead); \
 	FRIEND_TEST(DevTest, Ds1820AlarmReadsOnly); \
 	FRIEND_TEST(DevTest, Ds1820CrcRetry); \
-	FRIEND_TEST(DevTest, Ds1820TempEvent);
+	FRIEND_TEST(DevTest, Ds1820TempEvent); \
+	FRIEND_TEST(DevTest, Ds1820Window); \
+	FRIEND_TEST(FsTest, Ds1820WindowRoom);
 
 /* ds2408.h */
 #define TEST_FRIENDS_DS2408 \

@@ -1,3 +1,4 @@
+#include <deque>
 #include <optional>
 #include "ow_devices.h"
 #include "interface/ds1820.h"
@@ -33,6 +34,23 @@
 #define DS1820_EVENT_MIN_S 900
 #define DS1820_EVENT_MAX_S 3600
 #define DS1820_EVENT_DELTA 0.2f
+/* Open window: a reading DS1820_WINDOW_DROP K or more below the highest
+   of the last DS1820_WINDOW_SPAN_S seconds, falling at least
+   DS1820_WINDOW_RATE K a minute; with a humidity drop of
+   DS1820_WINDOW_HUM % at the same time 2/3 of the drop do. The next
+   reading has to agree (no single bad one). Closed again when it rose
+   twice in a row after its lowest, or made no new low for
+   DS1820_WINDOW_FLAT_S. None detected for DS1820_WINDOW_HOLD_S after,
+   while the room warms up again. Open longer than DS1820_WINDOW_LONG_S
+   is an event of its own. Defaults of the json config's "window_drop"
+   (0: off), "window_hum" and "window_span". */
+#define DS1820_WINDOW_DROP 0.6f
+#define DS1820_WINDOW_HUM 8
+#define DS1820_WINDOW_SPAN_S 600
+#define DS1820_WINDOW_RATE 0.1f
+#define DS1820_WINDOW_FLAT_S 600
+#define DS1820_WINDOW_HOLD_S 900
+#define DS1820_WINDOW_LONG_S 1800
 
 class ds1820 : public OwDev, public IDS1820 {
 	private:
@@ -62,6 +80,25 @@ class ds1820 : public OwDev, public IDS1820 {
 		void temp_event(HrClock::time_point now);
 		// reads the last conversion: adapts the polling, logs a change
 		void reading();
+		// open window detection, see DS1820_WINDOW_DROP
+		float window_drop = DS1820_WINDOW_DROP;
+		int window_hum = DS1820_WINDOW_HUM;
+		int window_span = DS1820_WINDOW_SPAN_S;
+		struct Sample {
+			HrClock::time_point t;
+			float temp;
+			int hum;	// -1 without humidity
+		};
+		std::deque<Sample> win_hist;
+		bool win_open = false;
+		bool win_pending = false;
+		bool win_long = false;
+		float win_min = 0, win_prev = 0, win_drop = 0;
+		int win_rises = 0, win_hum_from = -1, win_hum_to = -1;
+		HrClock::time_point win_since, win_low_at, win_hold;
+		void window_check(float t, int h, HrClock::time_point now);
+		void window_event(bool open, HrClock::time_point now);
+		int r_window(char* buf, size_t size, bool uncached, int idx);
 		// poll_interval, while fast divided by fast_factor
 		long interval_ms() const;
 		long poll_ms() const override;
@@ -99,6 +136,8 @@ class ds1820 : public OwDev, public IDS1820 {
 		/* the humidity of the last reading, false for a sensor that
 		   sends none: a real DS18B20 has 0xff in that byte */
 		bool hum_get(int& h) const { auto lk = lock(); h = hum; return temp_ok && hum <= 100; }
+		/* an open window detected by this sensor, see DS1820_WINDOW_DROP */
+		bool window_get() const { auto lk = lock(); return win_open; }
 
 		// IDS1820
 		float temp_read(const uint8_t flag);

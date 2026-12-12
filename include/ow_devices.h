@@ -149,6 +149,8 @@ class OwDevices : public IDevices
 		void dark_set(bool dark, const std::string& room = "") override;
 		void dark_clear(const std::string& room) override;
 		bool is_dark(const std::string& room = "") override;
+		/* a temperature sensor of the room sees an open window */
+		bool window_open(const std::string& room);
 		// the pins in a room, or with an empty room all that have one
 		std::vector<PinInfo> room_pins(const std::string& room = "");
 		// every room a pin is in or that has a dark flag of its own,

@@ -216,7 +216,8 @@ function fmtHum(h) {
 
 function tempRow(t) {
 	const row = el("div", "row" + (t.stale ? " stale" : ""));
-	const v = fmtTemp(t.temp) + (t.hum !== null && t.hum !== undefined ? " · " + fmtHum(t.hum) : "");
+	const v = fmtTemp(t.temp) + (t.hum !== null && t.hum !== undefined ? " · " + fmtHum(t.hum) : "")
+		+ (t.window ? " · 🪟 open" : "");
 	row.append(el("span", "ic on", "🌡"), el("span", "n", t.name), el("span", "v", v));
 	return row;
 }
@@ -393,6 +394,9 @@ function render(state) {
 			if (r.temps[0].hum !== null && r.temps[0].hum !== undefined)
 				h.append(el("span", "h", "💧 " + fmtHum(r.temps[0].hum)));
 		}
+		// a sensor of the room sees an open window (a sudden drop)
+		if (r.temps.some(t => t.window))
+			h.append(el("span", "h", "🪟 open"));
 		card.append(h);
 		r.outputs.sort(byRole).forEach(o => card.append(o.pwm ? levelRow(o) : outputRow(o)));
 		r.inputs.forEach(i => card.append(inputRow(i)));

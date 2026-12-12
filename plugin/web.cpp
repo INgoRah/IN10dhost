@@ -347,6 +347,7 @@ private:
 			json o{ { "rom", t.rom }, { "name", t.name }, { "stale", t.stale } };
 
 			o["hum"] = t.hum >= 0 ? json(t.hum) : json(nullptr);
+			o["window"] = t.window;
 
 			if (t.ok)
 				last_temp[t.rom] = t.temp;

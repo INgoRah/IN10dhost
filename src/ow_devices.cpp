@@ -637,6 +637,7 @@ std::vector<TempInfo> OwDevices::temps()
 			if (!d->hum_get(t.hum))
 				t.hum = -1;
 			t.stale = d->stale;
+			t.window = d->window_get();
 			out.push_back(std::move(t));
 		}
 	}
@@ -683,7 +684,19 @@ std::vector<std::string> OwDevices::rooms()
 		all.insert(p.room);
 	for (auto& r : swHdl.dark_rooms())
 		all.insert(std::move(r));
+	// a room with a temperature sensor only, for its window file
+	for (auto& t : temps())
+		if (!t.room.empty())
+			all.insert(t.room);
 	return std::vector<std::string>(all.begin(), all.end());
+}
+
+bool OwDevices::window_open(const std::string& room)
+{
+	for (const auto& t : temps())
+		if (t.window && t.room == room)
+			return true;
+	return false;
 }
 
 void OwDevices::dark_set(bool dark, const std::string& room)

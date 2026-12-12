@@ -1,3 +1,16 @@
+in10dfs (0.8.3) trixie; urgency=medium
+
+  * Add open window detection
+  * Add power_last_day and power_last_hour
+
+  -- INgo Rah <INgo.Rah@gmx.net>  Wed, 12 Dec 2026 10:29:00 +0000
+
+in10dfs (0.8.2) trixie; urgency=medium
+
+  * Add Alexa and its hue emulation
+
+  -- INgo Rah <INgo.Rah@gmx.net>  Wed, 11 Dec 2026 10:29:00 +0000
+
 in10dfs (0.8.1) trixie; urgency=medium
 
   * Add TR-64 fritzbox adapter with presence detection
