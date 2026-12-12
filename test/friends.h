@@ -23,11 +23,13 @@
 	FRIEND_TEST(DevTest, Ds1820CrcRetry); \
 	FRIEND_TEST(DevTest, Ds1820TempEvent); \
 	FRIEND_TEST(DevTest, Ds1820Window); \
-	FRIEND_TEST(FsTest, Ds1820WindowRoom);
+	FRIEND_TEST(FsTest, Ds1820WindowRoom); \
+	FRIEND_TEST(PluginsTest, HeatingScript);
 
 /* ds2408.h */
 #define TEST_FRIENDS_DS2408 \
 	FRIEND_TEST(FsTest, Ds2408Watchdog); \
+	FRIEND_TEST(PluginsTest, HeatingScript); \
 	FRIEND_TEST(PluginsTest, WebState); \
 	FRIEND_TEST(PluginsTest, FritzboxWlanAuto); \
 	FRIEND_TEST(PluginsTest, Ds2408DeviceSwitched); \
