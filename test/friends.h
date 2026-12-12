@@ -10,6 +10,7 @@
 /* ard_i2c.h */
 #define TEST_FRIENDS_ARD_I2C \
 	FRIEND_TEST(FsTest, ArduinoPower); \
+	FRIEND_TEST(FsTest, ArduinoEnergy); \
 	FRIEND_TEST(DevTest, ArduinoMeter);
 
 /* ds1820.h */
