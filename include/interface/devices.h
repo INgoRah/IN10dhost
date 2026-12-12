@@ -44,6 +44,8 @@ struct TempInfo {
 	int hum = -1;
 	/* not polled, see status/stale */
 	bool stale = false;
+	/* the sensor sees an open window (a sudden temperature drop) */
+	bool window = false;
 };
 
 /* A power meter (impulses of an electricity meter), see

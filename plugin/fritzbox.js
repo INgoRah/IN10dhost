@@ -33,6 +33,12 @@
  *   hold       minutes a device stays present after it was seen last, 15:
  *              an iPhone asleep drops off the WLAN for minutes now and
  *              then and is still at home
+ *   holds      a hold of their own for some devices, by entry (case does
+ *              not matter): { "TELEFUNKEN-TV": 2 }. For a TV or a PC that
+ *              answers a ping while it is on: away hold + one
+ *              probe_interval after it went off. For these a probe that
+ *              failed also outweighs the box's list, which keeps a
+ *              device that is off "active" for minutes
  *   probe_interval
  *              seconds between two probes of the devices, 60; 0 none
  *   probe_ports
@@ -142,6 +148,8 @@ const WRAP32 = 4294967296;
 const TRAFFIC = [ "rx_bytes", "tx_bytes", "rx_rate", "tx_rate", "rx_avg15", "tx_avg15" ];
 const DEV_FILES = [ "active", "seen", "via", "ip", "name", "mac" ];
 const PRESENT_FILE = "fritzbox/devices/present";
+/* entry -> the last probe of it got no answer */
+let probe_failed = {};
 const HOME_FILE = "fritzbox/home";
 const USERS_HOME_FILE = "fritzbox/users/home";
 const USER_FILES = [ "present", "since" ];
@@ -558,7 +566,9 @@ function got_hosts(hosts)
 			.sort((a, b) => b.active - a.active);
 		const h = found.length ? found[0] : null;
 		devs[e] = h;
-		if (h && h.active)
+		// one with a hold of its own is gone when its probe fails,
+		// whatever the box still lists
+		if (h && h.active && !(probe_failed[e] && own_hold_ms(e) !== null))
 			pres[e] = { seen: Date.now(), via: "box", ip: h.ip };
 	}
 }
@@ -646,6 +656,28 @@ function hold_ms()
 	return (isFinite(m) && m >= 0 ? m : 15) * MIN_MS;
 }
 
+/* the device's own hold from holds, in ms, null for none */
+function own_hold_ms(e)
+{
+	const h = opt("holds", null);
+	if (!h || typeof h != "object" || Array.isArray(h))
+		return null;
+	const k = e.toLowerCase();
+	for (const name of Object.keys(h))
+		if (name.toLowerCase() == k) {
+			const m = Number(h[name]);
+			return isFinite(m) && m >= 0 ? m * MIN_MS : null;
+		}
+	return null;
+}
+
+/* a device's hold: its own, else the one of all */
+function hold_of(e)
+{
+	const own = own_hold_ms(e);
+	return own !== null ? own : hold_ms();
+}
+
 function present(e, now)
 {
 	const p = pres[e];
@@ -653,7 +685,7 @@ function present(e, now)
 		return false;
 	// the time with the WLAN off does not count
 	const ref = wlan_off_at !== null && p.seen <= wlan_off_at ? wlan_off_at : now;
-	return ref - (p.seen + (p.credit || 0)) <= hold_ms();
+	return ref - (p.seen + (p.credit || 0)) <= hold_of(e);
 }
 
 /* the address to probe: the entry's own, or the box's for a name */
@@ -687,6 +719,7 @@ function probe_all()
 			queued = ow.probe(ip, ports, function(alive, how) {
 				if (alive)
 					pres[e] = { seen: Date.now(), via: how, ip: ip };
+				probe_failed[e] = !alive;
 				step();
 			});
 		} catch (err) {

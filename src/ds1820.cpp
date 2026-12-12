@@ -27,6 +27,7 @@ const FsEntry<ds1820> ds1820::table[] = {
 	{ "temperature", 5, 0, false, nullptr, nullptr, &ds1820::r_temperature, nullptr },
 	{ "humidity", 4, 0, false, nullptr, nullptr, &ds1820::r_humidity, nullptr },
 	{ "cfg", 3 * DS1820_CFG_SIZE, 0, false, nullptr, nullptr, &ds1820::r_cfg, &ds1820::w_cfg },
+	{ "window", 1, 0, false, nullptr, nullptr, &ds1820::r_window, nullptr },
 };
 const size_t ds1820::n_table = sizeof(ds1820::table) / sizeof(ds1820::table[0]);
 
@@ -66,6 +67,13 @@ int ds1820::r_temperature(char* buf, size_t, bool uncached, int)
 	alarm = false;
 	std::sprintf(buf, "%1.2f", temp);
 	return std::strlen(buf);
+}
+
+int ds1820::r_window(char* buf, size_t, bool, int)
+{
+	auto lk = lock();
+	buf[0] = win_open ? '1' : '0';
+	return 1;
 }
 
 int ds1820::r_humidity(char* buf, size_t, bool, int)
@@ -335,6 +343,7 @@ void ds1820::reading()
 	if (temp_ok) {
 		poll_adapt(temp);
 		temp_event(HrClock::now());
+		window_check(temp, hum <= 100 ? hum : -1, HrClock::now());
 	}
 	if (temp != old)
 		logger.info (std::format("{} temp={} °, hum={} %", rom, temp, hum));
@@ -356,6 +365,97 @@ void ds1820::temp_event(HrClock::time_point now)
 	logger.event("temp" +
 		Logger::kv("dev", display_name()) +
 		Logger::kv("val", std::format("{:.2f}", temp)));
+}
+
+/* One reading for the open window detection, see DS1820_WINDOW_DROP */
+void ds1820::window_check(float t, int h, HrClock::time_point now)
+{
+	auto lk = lock();
+	using std::chrono::seconds;
+
+	if (window_drop <= 0) {
+		if (win_open)
+			window_event(false, now);
+		win_hist.clear();
+		win_pending = false;
+		return;
+	}
+	if (win_open) {
+		if (t < win_min - 0.01f) {
+			win_min = t;
+			win_low_at = now;
+			win_rises = 0;
+		} else if (t > win_prev + 0.01f) {
+			win_rises++;
+		} else if (t < win_prev - 0.01f) {
+			win_rises = 0;
+		}
+		win_prev = t;
+		if (win_rises >= 2 || now - win_low_at >= seconds(DS1820_WINDOW_FLAT_S)) {
+			window_event(false, now);
+		} else if (!win_long && now - win_since >= seconds(DS1820_WINDOW_LONG_S)) {
+			win_long = true;
+			logger.event("window" + Logger::kv("room", room) + Logger::kv("dev", display_name()) +
+				Logger::kv("open", "1") + Logger::kv("long", "1") +
+				Logger::kv("minutes", std::to_string(std::chrono::duration_cast<seconds>(now - win_since).count() / 60)));
+		}
+	} else if (now >= win_hold) {
+		// the highest of the span before, and the humidity there
+		const Sample* top = nullptr;
+		for (const auto& s : win_hist)
+			if (now - s.t <= seconds(window_span) && (!top || s.temp > top->temp))
+				top = &s;
+		bool cand = false;
+		if (top) {
+			float drop = top->temp - t;
+			double mins = std::max(1.0, std::chrono::duration<double>(now - top->t).count() / 60);
+			bool hum_drop = h >= 0 && top->hum >= 0 && top->hum - h >= window_hum;
+			float need = hum_drop ? window_drop * 2 / 3 : window_drop;
+			cand = drop >= need && drop / mins >= DS1820_WINDOW_RATE;
+			if (cand && win_pending) {
+				win_open = true;
+				win_since = win_low_at = now;
+				win_min = win_prev = t;
+				win_rises = 0;
+				win_long = false;
+				win_drop = drop;
+				win_hum_from = hum_drop ? top->hum : -1;
+				window_event(true, now);
+			} else if (cand && !win_pending) {
+				// the next reading has to agree; its humidity is the
+				// first lower one
+				win_hum_to = h;
+			}
+		}
+		win_pending = cand && !win_open;
+	}
+	win_hist.push_back({ now, t, h });
+	while (!win_hist.empty() && now - win_hist.front().t > seconds(window_span))
+		win_hist.pop_front();
+}
+
+/* "window room=wohnzimmer dev=wohnzimmer open=1 drop=1.06 hum=47>33",
+   "... open=0 minutes=6", and ACT_DEV_CHANGE with window true/false */
+void ds1820::window_event(bool open, HrClock::time_point now)
+{
+	auto lk = lock();
+	std::string line = "window" + Logger::kv("room", room) + Logger::kv("dev", display_name()) +
+		Logger::kv("open", open ? "1" : "0");
+
+	if (open) {
+		line += Logger::kv("drop", std::format("{:.2f}", win_drop));
+		if (win_hum_from >= 0)
+			line += Logger::kv("hum", std::format("{}>{}", win_hum_from, win_hum_to));
+	} else {
+		win_open = false;
+		win_pending = false;
+		win_hold = now + std::chrono::seconds(DS1820_WINDOW_HOLD_S);
+		line += Logger::kv("minutes", std::to_string(
+			std::chrono::duration_cast<std::chrono::seconds>(now - win_since).count() / 60));
+	}
+	logger.event(line);
+	notify_change(json{ { "bus", bus }, { "type", type }, { "rom", rom.c_str() },
+		{ "room", room }, { "window", open } });
 }
 
 // An alarm: TH/TL, on an owSlave also each change of the value (its
@@ -436,6 +536,9 @@ json ds1820::to_json() const
 
 	j["fast_delta"] = fast_delta;
 	j["fast_factor"] = fast_factor;
+	j["window_drop"] = window_drop;
+	j["window_hum"] = window_hum;
+	j["window_span"] = window_span;
 	return j;
 }
 
@@ -448,4 +551,13 @@ void ds1820::from_json(const json& j)
 		j.at("fast_delta").get_to(fast_delta);
 	if (j.contains("fast_factor"))
 		j.at("fast_factor").get_to(fast_factor);
+	auto it = j.find("window_drop");
+	if (it != j.end() && it->is_number())
+		window_drop = it->get<float>();
+	it = j.find("window_hum");
+	if (it != j.end() && it->is_number_integer())
+		window_hum = it->get<int>();
+	it = j.find("window_span");
+	if (it != j.end() && it->is_number_integer() && it->get<int>() >= 60)
+		window_span = it->get<int>();
 }
