@@ -1295,6 +1295,75 @@ TEST_F(FsTest, PluginScriptAddRemove) {
 	std::filesystem::remove(b);
 }
 
+// the OPTIONS of a script: every one has its file with the default,
+// set or not; a write sets it, keeping a string a string
+TEST_F(FsTest, PluginScriptDefaults) {
+	if (!std::filesystem::exists(exec_path() / "libjsengine.so"))
+		GTEST_SKIP() << "built without quickjs";
+	struct stat st;
+	char buf[64];
+	auto rd = [&](const char* path) {
+		int n = fs_ops.read(path, buf, sizeof(buf), 0, nullptr);
+		return n > 0 ? std::string(buf, (size_t)n) : std::to_string(n);
+	};
+	auto wr = [](const char* path, const std::string& s) {
+		return fs_ops.write(path, s.c_str(), s.size(), 0, nullptr);
+	};
+	std::string a = (std::filesystem::current_path() / "opt_test.js").string();
+	std::ofstream(a) << R"JS(
+		const OPTIONS = {
+			level: { default: 3, type: "number", min: 0, max: 9 },
+			name: { default: "x", type: "string" },
+			code: { default: "", type: "string" },
+			grp: { a: { default: true } },
+		};
+		ow.file_add("js/level", 8);
+		function onRead(p) { return String(ow.config("level", -1)); }
+	)JS";
+	plugins.remove("jsengine");
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({
+		{ { "path", a }, { "options", { { "name", "set" } } } } }) } } } });
+
+	// not set: there with the default, the group a directory
+	ASSERT_EQ(fs_ops.getattr("/settings/plugins/jsengine/opt_test/options/level", &st, nullptr), 0);
+	EXPECT_TRUE(S_ISREG(st.st_mode));
+	EXPECT_EQ(rd("/settings/plugins/jsengine/opt_test/options/level"), "3\n");
+	EXPECT_EQ(rd("/settings/plugins/jsengine/opt_test/options/name"), "set\n");
+	ASSERT_EQ(fs_ops.getattr("/settings/plugins/jsengine/opt_test/options/grp", &st, nullptr), 0);
+	EXPECT_TRUE(S_ISDIR(st.st_mode));
+	EXPECT_EQ(rd("/settings/plugins/jsengine/opt_test/options/grp/a"), "true\n");
+	// the script itself sees only what is set
+	EXPECT_EQ(plugins.file_read("js/level", buf, sizeof(buf)), 2);
+	EXPECT_EQ(std::string(buf, 2), "-1");
+
+	// a write sets it; a string default keeps a number-like text a string
+	EXPECT_EQ(wr("/settings/plugins/jsengine/opt_test/options/level", "5\n"), 2);
+	EXPECT_EQ(plugins.file_read("js/level", buf, sizeof(buf)), 1);
+	EXPECT_EQ(wr("/settings/plugins/jsengine/opt_test/options/code", "0123"), 4);
+	EXPECT_EQ(wr("/settings/plugins/jsengine/opt_test/options/grp/a", "false"), 5);
+	json o = plugins.options_of("jsengine")["opt_test"]["options"];
+	EXPECT_EQ(o, (json{ { "name", "set" }, { "level", 5 }, { "code", "0123" }, { "grp", { { "a", false } } } }));
+	// one it does not have is still refused
+	EXPECT_EQ(wr("/settings/plugins/jsengine/opt_test/options/nothing", "1"), -ENOENT);
+
+	// the settings page's view: the schema and what is set
+	json all = plugins.settings_all();
+	ASSERT_GE(all.size(), 2u);
+	EXPECT_EQ(all[0]["name"], "in10dfs");
+	EXPECT_TRUE(all[0]["schema"].contains("log"));
+	EXPECT_EQ(all[0]["options"]["save_interval"], 0);
+	EXPECT_EQ(all[1]["schema"]["opt_test"]["options"]["level"]["max"], 9);
+	EXPECT_EQ(plugins.setting_write("jsengine", { "opt_test", "options", "level" }, "7"), 0);
+	EXPECT_EQ(plugins.options_of("jsengine")["opt_test"]["options"]["level"], 7);
+	EXPECT_EQ(plugins.setting_write("in10dfs", { "save_interval" }, "60"), 0);
+	EXPECT_EQ(plugins.settings_all()[0]["options"]["save_interval"], 60);
+	EXPECT_EQ(plugins.setting_write("in10dfs", { "save_interval" }, "0"), 0);
+	EXPECT_EQ(plugins.setting_write("in10dfs", { "unplug" }, "x"), -ENOENT);
+
+	plugins.remove("jsengine");
+	std::filesystem::remove(a);
+}
+
 TEST_F(FsTest, PluginScriptOptions) {
 	if (!std::filesystem::exists(exec_path() / "libjsengine.so"))
 		GTEST_SKIP() << "built without quickjs";

@@ -388,7 +388,7 @@ static int fs_getattr(const char* path_in, struct stat* st, struct fuse_file_inf
 				st->st_size = cfg.dump().size() + 1;
 				return 0;
 			}
-			json opts = plugins.options_of(pname);
+			json opts = plugins.view_of(pname);
 			const json* n = option_node(opts, rest);
 			if (n == nullptr)
 				return -ENOENT;
@@ -543,7 +543,7 @@ static int readdir_builtin(const char* path_in, void* buf, fuse_fill_dir_t fille
 		string pname;
 		std::vector<string> rest;
 		if (plugin_split(path, pname, rest)) {
-			json opts = plugins.options_of(pname);
+			json opts = plugins.view_of(pname);
 			if (opts.is_null())
 				return -ENOENT;
 			const json* n = option_node(opts, rest);
@@ -736,7 +736,7 @@ static int fs_read(const char* path_in, char* buf, size_t size, off_t offset,
 			if (rest.size() == 1 && rest[0] == "config") {
 				s = cfg.dump() + "\n";
 			} else {
-				json opts = plugins.options_of(pname);
+				json opts = plugins.view_of(pname);
 				const json* n = option_node(opts, rest);
 				if (n == nullptr)
 					return -ENOENT;

@@ -54,6 +54,18 @@
  *                someone walking through), the pin needs a role (it is
  *                read from ow.pins(), no bus access); or another
  *                sensor's detection, its ROM as a string
+ *   early_off*   K, 0: heats to that much below the target only (the
+ *                band of hysteresis moves down) - an underfloor heating
+ *                gives off heat for a long time after it stops
+ *   preheat_outside*  { "base": 60, "per_k": 5, "ref": 10, "min": 60,
+ *                "max": 180 }: preheat by the forecast instead,
+ *                base + per_k * (ref - the coldest hour until the
+ *                zone), within min and max; preheat without a forecast
+ *   season       { "off": 15, "on": 13 }: no heating ("summer", frost
+ *                guard and boost still work) while the mean of the next
+ *                24 hours of the forecast is above off, again below on;
+ *                decided at the start and at 05:00 each day. false: no
+ *                season. Needs weather/hourly of weather.js
  *   cycle        minutes of a cycle of a relay with a factor, 10: while
  *                the room heats it is on factor * cycle of each
  *   time_shift_min  moves the clock of the script, for tests only
@@ -77,8 +89,57 @@
  * why=profile" when a relay of the room goes on or off (shadow=1 in
  * shadow mode), "heating room=... target=21.50 why=..." when the
  * target changes. why: profile, preheat, boost, away, vacation, frost,
- * window, max_on, sensor, mode.
+ * window, max_on, sensor, mode, summer.
+ *
+ * Learning data, from the first relay of a room as it really is (also
+ * in shadow mode, when another control drives it):
+ *   "heating room=... phase=on temp=20.10 target=21.00 outside=3.2"
+ *   "heating room=... phase=off minutes=95 temp=20.90 rise=0.80
+ *    reached=80 outside=2.9" (reached: minutes until the target, - not)
+ *   "heating room=... overshoot=0.40 peak=21.30 after=45 outside=2.8"
+ *    when the room cools again after the peak, at most 4 h after off
  */
+
+/* the options, with their defaults, for the settings page and the
+   files below settings/plugins/jsengine/heating/options. All but
+   rooms and mode can be set per room as well, in its entry */
+var OPTIONS = {
+	mode: { default: "shadow", type: "string", enum: [ "shadow", "on", "off" ],
+		doc: "shadow decides and logs only, on switches, off keeps all off" },
+	holiday_state: { default: "", type: "string", doc: "German state for the public holidays, BW, BY, ...; nationwide only when empty" },
+	days_off: { default: [], type: "json", doc: "more weekend days: [\"2026-12-24\", \"2026-12-28..2026-12-31\"]" },
+	rooms: { default: {}, type: "json", web: false, doc: "the rooms: sensor, relays, workday and weekend profiles, own settings" },
+	hysteresis: { default: 0.2, type: "number", min: 0, max: 2, unit: "K", doc: "on below target - it, off at target + it" },
+	min_switch: { default: 5, type: "number", min: 0, unit: "min", doc: "a relay stays on or off that long at least" },
+	max_on: { default: 240, type: "number", min: 1, unit: "min", doc: "on in a row at most, then a pause" },
+	pause: { default: 20, type: "number", min: 0, unit: "min", doc: "off after max_on" },
+	preheat: { default: 30, type: "number", min: 0, unit: "min", doc: "a warmer zone starts that early" },
+	preheat_outside: {
+		base: { default: 60, type: "number", min: 0, unit: "min", doc: "preheat at ref outside (only with a forecast and when set)" },
+		per_k: { default: 5, type: "number", min: 0, unit: "min/K", doc: "more per K colder than ref" },
+		ref: { default: 10, type: "number", unit: "°C", doc: "the outside temperature of base" },
+		min: { default: 60, type: "number", min: 0, unit: "min", doc: "preheat at least" },
+		max: { default: 180, type: "number", min: 0, unit: "min", doc: "preheat at most" },
+	},
+	early_off: { default: 0, type: "number", min: 0, max: 2, unit: "K", doc: "heat to that much below the target only: the floor brings the rest" },
+	season: {
+		off: { default: 15, type: "number", unit: "°C", doc: "no heating while the next 24 h average above it" },
+		on: { default: 13, type: "number", unit: "°C", doc: "heating again below it" },
+	},
+	presence_day: { default: "08:00-22:00", type: "string", doc: "when nobody at home lowers the target" },
+	away_after: { default: 30, type: "number", min: 0, unit: "min", doc: "nobody at home that long first" },
+	away_decrease: { default: 2, type: "number", min: 0, unit: "K", doc: "less while nobody is at home" },
+	vacation_decrease: { default: 4, type: "number", min: 0, unit: "K", doc: "less on vacation" },
+	follow_vacation: { default: true, type: "bool", doc: "presence/vacation of presence.js counts as well" },
+	vacation: { default: false, type: "bool", doc: "on vacation (heating/vacation)" },
+	frost: { default: 12, type: "number", unit: "°C", doc: "never below" },
+	boost: {
+		kelvin: { default: 2, type: "number", min: 0, max: 10, unit: "K", doc: "more for a boost" },
+		minutes: { default: 60, type: "number", min: 1, unit: "min", doc: "a boost of 1 lasts that long" },
+	},
+	window: { default: true, type: "bool", doc: "an open window or door switches the room off" },
+	cycle: { default: 10, type: "number", min: 2, unit: "min", doc: "the cycle of a relay with a factor" },
+};
 
 const ACT_PERIODIC_SECOND = 4;
 const MIN_MS = 60 * 1000;
@@ -285,6 +346,97 @@ function in_span(spec, m)
 	return a <= b ? m >= a && m < b : m >= a || m < b;
 }
 
+/* --- the forecast of weather.js --- */
+
+let fc = null;          /* {fetched, hours: [[unix s, °C, W/m²], ...]} */
+let fc_read = 0;
+let summer = false;
+let season_day = "";
+
+/* weather/hourly, read again every 5 minutes */
+function forecast(ms)
+{
+	if (fc_read && ms - fc_read < 5 * MIN_MS && ms >= fc_read)
+		return fc;
+	fc_read = ms;
+	const v = ow.file_read("weather/hourly");
+	let j = null;
+	try {
+		j = v ? JSON.parse(v) : null;
+	} catch (e) {
+		j = null;
+	}
+	fc = j && Array.isArray(j.hours) ? j : null;
+	return fc;
+}
+
+/* the forecast's hours from ms on for h hours: [°C, ...] */
+function hours_ahead(ms, h)
+{
+	const f = forecast(ms);
+	if (!f)
+		return [];
+	const from = ms / 1000 - 3600, to = ms / 1000 + h * 3600;
+	return f.hours.filter(x => x[0] > from && x[0] < to && typeof x[1] == "number").map(x => x[1]);
+}
+
+/* the outside temperature now, null without a forecast for it */
+function outside_now(ms)
+{
+	const h = hours_ahead(ms, 0);
+	return h.length ? h[h.length - 1] : null;
+}
+
+function mean(a)
+{
+	return a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+}
+
+/* summer or not, at the start and each day at 05:00 */
+function season(ms)
+{
+	const so = opt("season", { off: 15, on: 13 });
+	if (so === false || !so || typeof so != "object") {
+		summer = false;
+		return;
+	}
+	const d = new Date(ms);
+	const day = ymd(d);
+	if (season_day == day || (season_day && d.getHours() < 5))
+		return;
+	const next = hours_ahead(ms, 24);
+	// half a day of forecast at least, else as it was
+	if (next.length < 12)
+		return;
+	season_day = day;
+	const m = mean(next);
+	const was = summer;
+	if (!summer && m > num(so.off, 15))
+		summer = true;
+	else if (summer && m < num(so.on, 13))
+		summer = false;
+	if (summer != was || !season_logged) {
+		season_logged = true;
+		ow.event("heating season=" + (summer ? "summer" : "heating") + " mean=" + m.toFixed(1));
+	}
+}
+let season_logged = false;
+
+/* the preheat minutes of a room for a zone in m minutes */
+function preheat_of(room, ms, m)
+{
+	const fixed = num(ropt(room, "preheat", 30), 30);
+	const po = ropt(room, "preheat_outside", null);
+	if (!po || typeof po != "object")
+		return fixed;
+	const h = hours_ahead(ms, Math.max(1, m / 60));
+	if (!h.length)
+		return fixed;
+	const lo = Math.min(...h);
+	const v = num(po.base, 60) + num(po.per_k, 5) * (num(po.ref, 10) - lo);
+	return Math.round(Math.max(num(po.min, 60), Math.min(num(po.max, 180), v)));
+}
+
 /* source key -> open since (ms), for the delay of a contact */
 let contact_since = {};
 
@@ -340,14 +492,16 @@ function target(room, ms, s)
 	if (p.t === null)
 		return { t: null, why: "profile" };
 	let t = p.t, why = "profile";
-	const pre = num(ropt(room, "preheat", 30), 30);
-	if (p.next && p.next.t > t && p.next.in <= pre) {
+	s.preheat = p.next && p.next.t > t ? preheat_of(room, ms, p.next.in) : null;
+	if (s.preheat !== null && p.next.in <= s.preheat) {
 		t = p.next.t;
 		why = "preheat";
 	}
 	if (s.boost_until > ms) {
 		return { t: t + s.boost_k, why: "boost" };
 	}
+	if (summer)
+		return { t: num(ropt(room, "frost", 12), 12), why: "summer" };
 	if (vacation()) {
 		t -= num(ropt(room, "vacation_decrease", 4), 4);
 		why = "vacation";
@@ -379,7 +533,7 @@ function state_of(room)
 	if (!st[room])
 		st[room] = { on: false, since: 0, pause_until: 0, boost_until: 0, boost_k: 0,
 			target: null, why: "", temp: null, hum: null, window: false, windows: [], sub: {},
-			on_ms: 0 };
+			on_ms: 0, preheat: null, phase: null, after: null };
 	return st[room];
 }
 
@@ -470,10 +624,13 @@ function check(room, ms, temps, pins)
 	} else if (s.on && ms - s.since >= max_on) {
 		want = false; why = "max_on"; force = true;
 		s.pause_until = ms + pause;
-	} else if (temp < tg.t - hyst) {
-		want = true;
-	} else if (temp >= tg.t + hyst) {
-		want = false;
+	} else {
+		// early_off: the band below the target, the floor brings the rest
+		const e = tg.why == "summer" || tg.why == "frost" ? 0 : num(ropt(room, "early_off", 0), 0);
+		if (temp < tg.t - e - hyst)
+			want = true;
+		else if (temp >= tg.t - e + hyst)
+			want = false;
 	}
 	if (want != s.on && (force || ms - s.since >= min_sw || s.since == 0)) {
 		s.on = want;
@@ -485,6 +642,54 @@ function check(room, ms, temps, pins)
 	apply(room, s, ms);
 }
 
+/* --- learning data: the heating phases as the relay really is --- */
+
+function fmt1(v)
+{
+	return v === null || v === undefined ? "-" : Number(v).toFixed(1);
+}
+
+function track(room, s, ms, pins)
+{
+	const r = relays(room)[0];
+	if (!r || s.temp === null)
+		return;
+	const p = pins[r.rom.toUpperCase() + "/" + r.pin];
+	// the real state; without (no role) what we drive, in mode on only
+	const on = p !== undefined ? !!p.on : mode() == "on" ? s.on : null;
+	if (on === null)
+		return;
+	const out = outside_now(ms);
+	const tail = " outside=" + fmt1(out);
+	if (on && !s.phase) {
+		if (s.after)
+			s.after = null;
+		s.phase = { start: ms, t0: s.temp, reached: null };
+		ow.event("heating room=" + room + " phase=on temp=" + fmt(s.temp) + " target=" + fmt(s.target) + tail);
+	} else if (on && s.phase) {
+		if (s.phase.reached === null && s.target !== null && s.temp >= s.target)
+			s.phase.reached = Math.round((ms - s.phase.start) / MIN_MS);
+	} else if (!on && s.phase) {
+		const ph = s.phase;
+		s.phase = null;
+		ow.event("heating room=" + room + " phase=off minutes=" + Math.round((ms - ph.start) / MIN_MS)
+			+ " temp=" + fmt(s.temp) + " rise=" + fmt(s.temp - ph.t0)
+			+ " reached=" + (ph.reached === null ? "-" : ph.reached) + tail);
+		s.after = { off: ms, t: s.temp, peak: s.temp, peak_at: ms };
+	} else if (!on && s.after) {
+		const a = s.after;
+		if (s.temp > a.peak) {
+			a.peak = s.temp;
+			a.peak_at = ms;
+		}
+		if (s.temp < a.peak - 0.1 || ms - a.off >= 4 * 60 * MIN_MS) {
+			s.after = null;
+			ow.event("heating room=" + room + " overshoot=" + fmt(a.peak - a.t) + " peak=" + fmt(a.peak)
+				+ " after=" + Math.round((a.peak_at - a.off) / MIN_MS) + tail);
+		}
+	}
+}
+
 /* --- files --- */
 
 function status_text(ms)
@@ -492,6 +697,10 @@ function status_text(ms)
 	let out = "mode " + mode() + ", " + day_type(new Date(ms)) + (vacation() ? ", vacation" : "")
 		+ (away_since !== null ? ", nobody at home since " + hhmm(new Date(away_since).getHours() * 60
 			+ new Date(away_since).getMinutes()) : "") + "\n";
+	const o = outside_now(ms), next = hours_ahead(ms, 24);
+	out += "outside " + (o === null ? "unknown (no forecast)" : fmt1(o) + " °C, next 24 h "
+		+ fmt1(Math.min(...next)) + " to " + fmt1(Math.max(...next)) + " °C") + ", "
+		+ (summer ? "summer: no heating" : "heating season") + "\n";
 	for (const room of Object.keys(rooms())) {
 		const s = state_of(room);
 		const p = profile_at(room, ms);
@@ -533,6 +742,10 @@ function state_json(ms)
 		boost: { minutes: num((opt("boost", {}) || {}).minutes, 60),
 			kelvin: num((opt("boost", {}) || {}).kelvin, 2) },
 		rooms: [], controls: [ "heating/mode", "heating/vacation" ] };
+	const next = hours_ahead(ms, 24);
+	out.outside = { now: round(outside_now(ms), 1), min24: next.length ? Math.min(...next) : null,
+		max24: next.length ? Math.max(...next) : null, mean24: round(mean(next), 1),
+		summer: summer, forecast: fc !== null };
 	for (const room of Object.keys(rooms())) {
 		const s = state_of(room);
 		const p = profile_at(room, ms);
@@ -542,6 +755,7 @@ function state_json(ms)
 		out.rooms.push({ name: room, temp: round(s.temp, 2), hum: round(s.hum, 0),
 			window: s.window, windows: s.windows, target: round(s.target, 2), why: s.state_why || s.why,
 			on: s.on, since: s.since ? clock(s.since) : null,
+			preheat: s.preheat, early_off: num(ropt(room, "early_off", 0), 0),
 			on_today: Math.round(s.on_ms / MIN_MS),
 			boost_min: s.boost_until > ms ? Math.ceil((s.boost_until - ms) / MIN_MS) : 0,
 			boost_k: s.boost_until > ms ? s.boost_k : num(b.kelvin, 2),
@@ -655,6 +869,7 @@ function onAction(code)
 	} else {
 		away_since = null;
 	}
+	season(ms);
 	const temps = ow.temps() || [];
 	let pins = {};
 	for (const p of ow.pins() || [])
@@ -672,6 +887,7 @@ function onAction(code)
 		if (minute)
 			reassert(room, s);
 		check(room, ms, temps, pins);
+		track(room, s, ms, pins);
 	}
 	last_tick = ms;
 	tick_day = day;

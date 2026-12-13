@@ -191,6 +191,9 @@ private:
 		/* its settings, from the config; read with ow.config(), shown
 		   and edited below settings/plugins/jsengine/<name>/options */
 		json options = json::object();
+		/* what its options are, its OPTIONS (see Plugin::options_schema()),
+		   null without */
+		json schema;
 		/* the callbacks of its ow.http_get() calls by request id, freed
 		   with the context */
 		std::map<uint64_t, JSValue> http_cb;
@@ -1461,6 +1464,31 @@ private:
 		else if (logger)
 			logger->info(std::format("jsengine: loaded {}", sc.path));
 		JS_FreeValue(sc.ctx, res);
+		sc.schema = script_schema(sc);
+	}
+
+	/* the script's OPTIONS, a global of it (var, let or const), as JSON */
+	json script_schema(Script& sc)
+	{
+		static const char probe[] =
+			"typeof OPTIONS == 'object' && OPTIONS !== null ? JSON.stringify(OPTIONS) : ''";
+		deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds(SCRIPT_TIMEOUT_MS);
+		JSValue v = JS_Eval(sc.ctx, probe, sizeof(probe) - 1, "<options>", JS_EVAL_TYPE_GLOBAL);
+		json out;
+		if (JS_IsString(v)) {
+			const char* t = JS_ToCString(sc.ctx, v);
+			if (t) {
+				json j = json::parse(t, nullptr, false);
+				if (j.is_object())
+					out = std::move(j);
+				JS_FreeCString(sc.ctx, t);
+			}
+		} else if (JS_IsException(v)) {
+			JS_FreeValue(sc.ctx, JS_GetException(sc.ctx));
+		}
+		JS_FreeValue(sc.ctx, v);
+		return out;
 	}
 
 	/* A script reloaded after the start missed ACT_INITIALIZED and
@@ -1695,6 +1723,17 @@ public:
 		return j;
 	}
 
+	/* {"heating": {"options": <its OPTIONS>}, ...} */
+	json options_schema() const override
+	{
+		json j = json::object();
+
+		for (size_t i = 0; i < scripts.size(); i++)
+			if (scripts[i]->schema.is_object())
+				j[script_name(i)] = json{ { "options", scripts[i]->schema } };
+		return j;
+	}
+
 	/* [script, "options", key, ...]: takes effect at once, ow.config()
 	   reads it from here. The path is the file the config names. */
 	int option_set(const std::vector<std::string>& path, const json& value, bool create) override
@@ -1729,9 +1768,11 @@ public:
 			if (!node->is_object())
 				return -ENOENT;
 			if (!node->contains(path[i])) {
-				if (!create)
+				// not set yet: one of its OPTIONS, or a new one made
+				if (!create && schema_at(sc->schema,
+						std::vector<std::string>(path.begin() + 2, path.end())) == nullptr)
 					return -ENOENT;
-				(*node)[path[i]] = json(nullptr);
+				(*node)[path[i]] = i + 1 == path.size() ? json(nullptr) : json::object();
 			}
 			node = &(*node)[path[i]];
 		}

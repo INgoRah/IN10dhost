@@ -228,7 +228,8 @@ forever.
 - [weather.js](weather.js): today's minimum and maximum, the
   temperature now, rain and sunshine from Open-Meteo (free, no key) in
   `weather/tmin`, `tmax`, `temp`, `rain`, `rain_prob`, `sun`, `clouds`
-  and `status/weather`. Fetched at fixed times (`times`, default
+  and `status/weather`, and the next 48 hours (temperature, sun in
+  W/m²) as JSON in `weather/hourly` for heating.js. Fetched at fixed times (`times`, default
   04:30 07:00 10:00 13:00 16:00 19:00; 04:30 always) and once at the
   start, a failed fetch again every 10 minutes; with `iobroker` set also pushed there
   through simple-api. Logs an event line per reading. Options in the
@@ -318,7 +319,24 @@ forever.
   tab, see [Heating tab](#heating-tab)); events
   `heating room=... on=1 temp=... target=... why=...` and `heating
   room=... target=... why=...` (why: profile, preheat, boost, away,
-  vacation, frost, window, max_on, sensor, mode). The options are at
+  vacation, frost, window, max_on, sensor, mode, summer).
+
+  With weather.js (`weather/hourly`), the forecast steers it as well -
+  for an underfloor heating that reacts in hours, not minutes:
+  `season` `{"off": 15, "on": 13}` stops heating (frost guard and
+  boost still work) while the mean of the next 24 hours is above
+  `off`, until it is below `on`, decided at the start and at 05:00;
+  `preheat_outside` `{"base": 60, "per_k": 5, "ref": 10, "min": 60,
+  "max": 180}` starts a warmer zone `base + per_k * (ref - the coldest
+  hour until then)` minutes early instead of `preheat`; `early_off`
+  (K) heats only to that much below the target, the floor brings the
+  rest. Without a forecast it keeps the fixed rules.
+
+  Learning data, from a room's first relay as it really is (in shadow
+  mode too, when another control drives it): `heating room=...
+  phase=on temp= target= outside=`, `phase=off minutes= temp= rise=
+  reached= outside=` and, when the room cools again after its peak,
+  `overshoot= peak= after= outside=`. The options are at
   the top of the script; every one but `rooms` and `mode` can be set
   per room as well
 
@@ -349,6 +367,7 @@ The interface is:
 | `info()` | print a version banner |
 | `exit()` | before unloading |
 | `fs_read(path, buf, size)` / `fs_write(path, buf, size)` | a read or write of one of its files, see below |
+| `options_schema()` | its settings with defaults and docs, as a script's [`OPTIONS`](#declaring-the-options): files for the ones not set, the Settings tab of the web page; optional |
 
 `action()` receives an `ActionEvent`:
 
@@ -628,6 +647,29 @@ The profiles are set in the options, not on the page. The page writes
 text only to the files the state names in its `controls`, below
 `heating/` only.
 
+### Settings tab
+
+The "Settings" tab lists every setting: the daemon's (`log`, `poll`,
+`save_interval`), each plugin's and each script's options, with their
+defaults and docs as the plugin's `options_schema()` or the script's
+`OPTIONS` declares them (a plugin or script without one shows what is
+set). Bold is set, grey the default; a change is written when the field
+is left, as a write to its file below `settings/` would, and checked
+against the declaration first (a number in its range, one of the
+`enum`). Clearing a field writes the default.
+
+Not from the page: settings marked `web: false` (the web plugin's
+address, certificates and `auth`, the rooms of heating.js, a script's
+path, ...), lists and objects not declared, and the secrets show as
+`********` only - a new one can be typed in. `"settings": "ro"` in the
+web plugin's options shows them read only, `"off"` hides the tab. The
+page can change how the house behaves: give it an `auth`.
+
+| request | |
+|---|---|
+| `GET /api/settings` | `{"mode": "rw", "plugins": [{"name", "schema", "options"}], "errors": {"<plugin>/<path>": "..."}}`, the daemon first as `in10dfs` |
+| `POST /api/settings` | `{"plugin": "jsengine", "path": ["heating", "options", "early_off"], "value": "0.3"}`; 400 with `{"error"}` for a value the setting does not take, 403 for one the page must not change |
+
 ### Logs tab
 
 The "Logs" tab shows the newest daily report (an older one from the
@@ -819,6 +861,32 @@ cat  /mnt/1wire/settings/plugins/jsengine/door_bell/options/quiet
 echo 30 > /mnt/1wire/settings/plugins/jsengine/door_bell/options/quiet
 touch    /mnt/1wire/settings/plugins/jsengine/door_bell/options/new   # then write it
 ```
+
+### Declaring the options
+
+A script tells which options it has, with their defaults, in a global
+`OPTIONS` (`var`, `let` or `const`). Then every option has its file
+below `options/`, set or not (reading one not set gives the default),
+a write to one not set sets it, and the web page's Settings tab lists
+them:
+
+```js
+var OPTIONS = {
+    quiet:   { default: 10, type: "number", min: 0, unit: "s", doc: "between two pictures" },
+    caption: { default: "Doorbell", type: "string" },
+    token:   { default: "", type: "string", secret: true },
+    boost:   { kelvin:  { default: 2, type: "number" },     // a group: a directory
+               minutes: { default: 60, type: "number" } },
+};
+```
+
+A setting is an object with `default` (or `type`): `type` is
+`number`, `string`, `bool` or `json` (lists, objects; from the default
+when left out), and optionally `doc`, `unit`, `min`, `max`, `enum`
+(the values it takes), `secret: true` (masked on the page) and
+`web: false` (not changed from the page). Any other object is a group.
+`ow.config()` still returns only what is set: keep the defaults of
+`OPTIONS` and of the `ow.config()` calls the same.
 
 A write is live: the script's next `ow.config()` sees it, without a
 reload. `path` is read only. A script can set its own options too, with

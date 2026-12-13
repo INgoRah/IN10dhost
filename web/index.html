@@ -103,6 +103,22 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 	border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
 .btns button.end { border-color: var(--heat); color: var(--heat); }
 .btns button:disabled { opacity: .5; }
+/* settings */
+#settings { grid-template-columns: repeat(auto-fill, minmax(24rem, 1fr)); align-items: start; }
+.set { display: grid; grid-template-columns: minmax(8rem, 40%) 1fr; gap: .2rem .6rem; align-items: center;
+	padding: .4rem 0; border-top: 1px solid var(--line); }
+.set .k { font-size: .9rem; overflow-wrap: anywhere; }
+.set .k.def { color: var(--muted); }
+.set .k.isset { font-weight: 600; }
+.set input, .set select, .set textarea { font: inherit; font-size: .9rem; width: 100%; padding: .25rem .4rem;
+	border: 1px solid var(--line); border-radius: .35rem; background: var(--bg); color: var(--fg); }
+.set textarea { font-family: ui-monospace, monospace; font-size: .8rem; min-height: 2.2rem; }
+.set input[type=checkbox] { width: auto; justify-self: start; }
+.set .d { grid-column: 1 / -1; color: var(--muted); font-size: .78rem; }
+.set .d .e { color: var(--heat); }
+.set.saved input, .set.saved select, .set.saved textarea { border-color: var(--ok); }
+.set.failed input, .set.failed select, .set.failed textarea { border-color: var(--heat); }
+.grp { margin: .6rem 0 0; font-size: .85rem; color: var(--muted); text-transform: none; }
 .weather .now { display: flex; align-items: center; gap: .75rem; margin: .25rem 0 .75rem; }
 .weather .sky { font-size: 2.6rem; line-height: 1; }
 .weather .temp { font-size: 2.4rem; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -124,6 +140,7 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 		<button class="tab" role="tab" data-tab="heating" type="button" id="heattab" hidden>Heating</button>
 		<button class="tab" role="tab" data-tab="devices" type="button" id="devtab" hidden>Devices</button>
 		<button class="tab" role="tab" data-tab="logs" type="button" id="logtab" hidden>Logs</button>
+		<button class="tab" role="tab" data-tab="settings" type="button" id="settab" hidden>Settings</button>
 	</nav>
 	<button id="alloff" type="button" title="All lights off">All off</button>
 </header>
@@ -131,6 +148,7 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 <main id="home" role="tabpanel"><p class="empty">Loading…</p></main>
 <main id="rooms" role="tabpanel" hidden></main>
 <main id="heating" role="tabpanel" hidden></main>
+<main id="settings" role="tabpanel" hidden></main>
 <main id="devices" role="tabpanel" hidden></main>
 <main id="logs" role="tabpanel" hidden>
 	<div class="bar">
@@ -390,7 +408,7 @@ function panelCard(p) {
 
 // --- heating: heating/state of heating.js ---
 
-const WHY = { profile: "profile", preheat: "preheating", boost: "boost", away: "nobody home",
+const WHY = { summer: "summer", profile: "profile", preheat: "preheating", boost: "boost", away: "nobody home",
 	vacation: "vacation", frost: "frost guard", window: "window open", max_on: "max on-time pause",
 	sensor: "no sensor value", mode: "heating off" };
 
@@ -423,6 +441,12 @@ function heatHead(h) {
 	const day = el("div", "row");
 	day.append(el("span", "n", "Today"), el("span", "v", h.day === "weekend" ? "weekend / holiday" : "workday"));
 	card.append(day);
+	const o = h.outside || {};
+	const out = el("div", "row");
+	out.append(el("span", "n", "Outside"), el("span", "v", o.now === null || o.now === undefined ? "no forecast"
+		: o.now.toFixed(1) + " °C, 24 h " + o.min24.toFixed(1) + " … " + o.max24.toFixed(1) + " °C"
+			+ (o.summer ? ", summer: no heating" : "")));
+	card.append(out);
 	const pres = el("div", "row" + (h.home === 0 ? "" : " on"));
 	pres.append(el("span", "n", "Presence"), el("span", "v",
 		h.home === 1 ? "home" : h.home === 0 ? "away" + (h.away_since ? " since " + h.away_since : "") : "unknown"));
@@ -504,7 +528,8 @@ function heatRoom(h, r) {
 				: (x.want ? "would be on" : "would be off") + (x.on === null ? "" : ", is " + (x.on ? "on" : "off"))));
 		card.append(row);
 	}
-	if (r.next) card.append(el("p", "sub", "next: " + r.next.time + " → " + r.next.t + " °C"));
+	if (r.next) card.append(el("p", "sub", "next: " + r.next.time + " → " + r.next.t + " °C"
+		+ (r.preheat ? ", starts " + r.preheat + " min early" : "")));
 	card.append(...timeline(r));
 	const btns = el("div", "btns");
 	if (r.boost_min > 0) {
@@ -660,18 +685,171 @@ for (const b of $logs.querySelectorAll("[data-log]"))
 $logdate.onchange = () => loadLog("report");
 $logfilter.oninput = showLog;
 
+// --- settings: every setting of the daemon and the plugins ---
+
+const $settings = document.getElementById("settings");
+const $settab = document.getElementById("settab");
+let setMode = "ro";
+
+function isLeaf(s) {
+	return s && typeof s === "object" && !Array.isArray(s) && ("default" in s || "type" in s);
+}
+
+function typeOf(sc, v) {
+	if (sc && sc.type) return sc.type;
+	const d = sc && "default" in sc ? sc.default : v;
+	return typeof d === "boolean" ? "bool" : typeof d === "number" ? "number"
+		: typeof d === "string" ? "string" : "json";
+}
+
+function show(v, type) {
+	if (v === undefined || v === null) return "";
+	return type === "json" || typeof v === "object" ? JSON.stringify(v) : String(v);
+}
+
+// the rows of a tree: the schema's settings, and what is set beyond it
+function walk(schema, opts, path, out) {
+	const keys = new Set([...Object.keys(schema || {}), ...Object.keys(opts || {})]);
+	for (const k of keys) {
+		const sc = schema ? schema[k] : undefined;
+		const v = opts ? opts[k] : undefined;
+		if (isLeaf(sc)) out.push({ path: [...path, k], sc: sc, v: v, set: v !== undefined });
+		else if ((sc && typeof sc === "object") || (v && typeof v === "object" && !Array.isArray(v)))
+			walk(sc, v && typeof v === "object" && !Array.isArray(v) ? v : undefined, [...path, k], out);
+		else if (v !== undefined) out.push({ path: [...path, k], sc: null, v: v, set: true });
+	}
+	return out;
+}
+
+async function saveSetting(plugin, row, path, text) {
+	row.classList.remove("saved", "failed");
+	const d = row.querySelector(".d .e");
+	if (d) d.textContent = "";
+	try {
+		const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ plugin: plugin, path: path, value: text }) });
+		const j = await r.json().catch(() => ({}));
+		if (!r.ok) throw new Error(j.error || r.status + " " + r.statusText);
+		// written within a second, then read back
+		setTimeout(() => loadSettings().then(() => {}), 1500);
+		row.classList.add("saved");
+	} catch (e) {
+		row.classList.add("failed");
+		if (d) d.textContent = " " + e.message;
+	}
+}
+
+function settingRow(plugin, r, errors) {
+	const row = el("div", "set");
+	const type = typeOf(r.sc, r.v);
+	const label = r.path.slice(plugin === "jsengine" ? 2 : 0).join(" / ");
+	row.append(el("span", "k " + (r.set ? "isset" : "def"), label));
+	const ro = setMode !== "rw" || (r.sc && r.sc.web === false);
+	const secret = r.sc ? !!r.sc.secret : false;
+	const def = r.sc && "default" in r.sc ? r.sc.default : undefined;
+	const cur = r.set ? r.v : def;
+	let input;
+	if (type === "bool") {
+		input = el("input");
+		input.type = "checkbox";
+		input.checked = cur === true;
+		input.onchange = () => saveSetting(plugin, row, r.path, input.checked ? "true" : "false");
+	} else if (r.sc && Array.isArray(r.sc.enum)) {
+		input = el("select");
+		for (const e of r.sc.enum) {
+			const o = el("option", null, String(e));
+			o.value = String(e);
+			input.append(o);
+		}
+		input.value = show(cur, type);
+		input.onchange = () => saveSetting(plugin, row, r.path, input.value);
+	} else {
+		input = el(type === "json" ? "textarea" : "input");
+		if (type === "number") input.type = "number";
+		if (type === "number") input.step = "any";
+		if (secret) input.type = "password";
+		input.value = secret ? "" : show(r.set ? r.v : undefined, type);
+		input.placeholder = secret ? (r.set && r.v ? "(set)" : "") : show(def, type);
+		input.onchange = () => {
+			if (secret && !input.value) return;
+			const t = input.value.trim() === "" && def !== undefined ? show(def, type) : input.value;
+			saveSetting(plugin, row, r.path, t);
+		};
+	}
+	input.disabled = ro;
+	input.setAttribute("aria-label", label);
+	row.append(input);
+	const doc = el("span", "d", (r.sc && r.sc.doc ? r.sc.doc : "")
+		+ (r.sc && r.sc.unit ? " [" + r.sc.unit + "]" : "")
+		+ (def !== undefined && !secret ? (r.sc && r.sc.doc ? " - " : "") + "default " + (show(def, type) || "\"\"") : ""));
+	const err = errors[plugin + "/" + r.path.join("/")];
+	doc.append(el("span", "e", err ? " " + err : ""));
+	if (err) row.classList.add("failed");
+	row.append(doc);
+	return row;
+}
+
+function settingsCard(title, plugin, rows, errors, sub) {
+	const card = el("section", "room");
+	card.append(el("h2", null, title));
+	if (sub) card.append(el("p", "sub", sub));
+	if (!rows.length) card.append(el("p", "sub", "No settings."));
+	for (const r of rows) card.append(settingRow(plugin, r, errors));
+	return card;
+}
+
+async function loadSettings() {
+	let j;
+	try {
+		const r = await fetch("/api/settings");
+		if (!r.ok) return;
+		j = await r.json();
+	} catch (e) { return; }
+	setMode = j.mode;
+	const errors = j.errors || {};
+	const cards = [];
+	for (const p of j.plugins) {
+		if (p.name === "jsengine") {
+			// a card per script, its options
+			for (const [name, sc] of Object.entries(p.options || {})) {
+				if (!sc || typeof sc !== "object") continue;
+				const schema = p.schema && p.schema[name] ? p.schema[name].options : undefined;
+				const rows = walk(schema, sc.options, [name, "options"], []);
+				cards.push(settingsCard(name + ".js", "jsengine", rows, errors, sc.path));
+			}
+			continue;
+		}
+		cards.push(settingsCard(p.name === "in10dfs" ? "in10dfs (daemon)" : p.name, p.name,
+			walk(p.schema, p.options, [], []), errors));
+	}
+	if (setMode !== "rw") cards.unshift(el("p", "empty", "Read only (web option settings: ro)."));
+	$settings.replaceChildren(...cards);
+}
+
+async function initSettings() {
+	try {
+		const r = await fetch("/api/settings");
+		if (!r.ok) return;
+		$settab.hidden = false;
+		if (location.hash === "#settings") showTab();
+	} catch (e) { /* no settings: no tab */ }
+}
+
 // the tab in the address (#rooms), so a reload or a home screen
 // shortcut keeps it
 function showTab() {
 	let tab = location.hash.slice(1);
 	if (tab === "devices" && $devtab.hidden) tab = "home";
 	if (tab === "heating" && $heattab.hidden) tab = "home";
+	if (tab === "settings" && $settab.hidden) tab = "home";
 	if (tab === "logs" && $logtab.hidden) tab = "home";
-	if (tab !== "rooms" && tab !== "devices" && tab !== "logs" && tab !== "heating") tab = "home";
+	if (!["rooms", "devices", "logs", "heating", "settings"].includes(tab)) tab = "home";
 	$home.hidden = tab !== "home";
 	$rooms.hidden = tab !== "rooms";
 	$devices.hidden = tab !== "devices";
 	$heating.hidden = tab !== "heating";
+	if ($settings.hidden && tab === "settings") loadSettings();
+	$settings.hidden = tab !== "settings";
 	if ($logs.hidden && tab === "logs" && !logText) loadLog(logWhich);
 	$logs.hidden = tab !== "logs";
 	for (const b of document.querySelectorAll("nav .tab"))
@@ -685,6 +863,7 @@ showTab();
 document.getElementById("alloff").onclick = () => post("/api/role", { role: "light", on: false });
 connect();
 initLogs();
+initSettings();
 </script>
 </body>
 </html>

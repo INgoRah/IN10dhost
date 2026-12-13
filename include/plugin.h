@@ -99,6 +99,19 @@ public:
 	   thread of the plugin's own waiting for it can deadlock with
 	   exit(). */
 	virtual int file_read(const string& path, char* buf, size_t size) = 0;
+	/* Every setting for a settings page, see Plugins::settings_all():
+	   [{"name": "web", "schema": {...}, "options": {...}}, ...], the
+	   daemon's own first as "in10dfs". Only from action(), like
+	   file_read(). */
+	virtual json settings_all() { return json::array(); }
+	/* A setting written as from the settings page: what a write to
+	   settings/plugins/<plugin>/<path...> does ("in10dfs": settings/<key>).
+	   0 or a negative errno. Only from action(). */
+	virtual int setting_write(const string& plugin, const std::vector<string>& path, const string& text)
+	{
+		(void)plugin; (void)path; (void)text;
+		return -ENOSYS;
+	}
 	/* The paths of all plugins' files below prefix ("web/"), sorted */
 	virtual std::vector<string> file_list(const string& prefix)
 	{
@@ -164,6 +177,28 @@ public:
 	   config itself; a plugin whose config is not shaped that way (the
 	   scripting plugin: a list of scripts) gives a view of it. */
 	virtual json options_get() const { return config_get(); }
+
+	/* What the settings are, for the settings page and for the files of
+	   the ones not set: a tree like options_get(), each setting an
+	   object with "default" (or "type" without one), and optionally
+	   "doc", "type" ("number", "string", "bool", "json"), "min", "max",
+	   "unit", "enum" (the values it takes), "secret": true (shown
+	   masked) and "web": false (not changed from the page). An object
+	   without "default" or "type" is a group, like a directory. Null
+	   when the plugin does not tell. */
+	virtual json options_schema() const { return json(); }
+
+	/* the setting at path in a schema, nullptr when it has none */
+	static const json* schema_at(const json& schema, const std::vector<string>& path)
+	{
+		const json* n = &schema;
+		for (const auto& k : path) {
+			if (!n->is_object() || n->contains("default") || n->contains("type") || !n->contains(k))
+				return nullptr;
+			n = &(*n)[k];
+		}
+		return n->is_object() && (n->contains("default") || n->contains("type")) ? n : nullptr;
+	}
 	/* A write to the file at path (the keys from the top of
 	   options_get()) with value; create when the file is new. 0, or a
 	   negative errno: -ENOENT for a setting the plugin does not have,
@@ -181,9 +216,14 @@ public:
 			if (!node->is_object())
 				return -ENOENT;
 			if (!node->contains(path[i])) {
-				if (!create || i + 1 != path.size())
-					return -ENOENT;
-				return -EPERM;
+				// one the schema has: set the first time now
+				if (schema_at(options_schema(), path) != nullptr) {
+					(*node)[path[i]] = i + 1 == path.size() ? json(nullptr) : json::object();
+				} else {
+					if (!create || i + 1 != path.size())
+						return -ENOENT;
+					return -EPERM;
+				}
 			}
 			node = &(*node)[path[i]];
 		}

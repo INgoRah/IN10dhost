@@ -613,6 +613,28 @@ public:
 		logger = nullptr;
 	}
 
+	json options_schema() const override
+	{
+		return json{
+			{ "token", { { "default", "" }, { "type", "string" }, { "secret", true },
+				{ "doc", "the bot's token from @BotFather" } } },
+			{ "chat_id", { { "default", "" }, { "type", "string" }, { "doc", "the chat to send to (and read from)" } } },
+			{ "min_interval_ms", { { "default", 1100 }, { "type", "number" }, { "min", 0 }, { "max", 60000 },
+				{ "unit", "ms" }, { "doc", "between two messages at least" } } },
+			{ "max_queue", { { "default", 20 }, { "type", "number" }, { "min", 1 }, { "max", 1000 },
+				{ "doc", "messages waiting at most, older ones are dropped" } } },
+			{ "photo_insecure", { { "default", false }, { "type", "bool" },
+				{ "doc", "fetch photos (a camera) without checking its certificate" } } },
+			{ "receive", { { "default", false }, { "type", "bool" }, { "doc", "read the messages of the chat" } } },
+			{ "routes", { { "default", json::object() }, { "type", "json" }, { "web", false },
+				{ "doc", "first word -> file, {\"s\": \"alexa/say\", \"p\": {\"file\": \"presence/run\", \"value\": 1}}" } } },
+			{ "default", { { "default", "alexa/announce" }, { "type", "string" },
+				{ "doc", "the file for a message without a route, none when empty" } } },
+			{ "api", { { "default", "https://api.telegram.org" }, { "type", "string" }, { "web", false },
+				{ "doc", "the Bot API server" } } },
+		};
+	}
+
 	json config_get() const override
 	{
 		std::lock_guard<std::mutex> lk(mtx);
