@@ -1670,6 +1670,9 @@ public:
 	// WLANConfiguration:1..3, 2.4 GHz, 5 GHz and the guests
 	std::atomic<bool> wlan[4] = { false, true, true, true };
 	std::string last_soap;
+	// the MACs woken on LAN
+	std::vector<std::string> woken;
+	std::mutex m;
 
 	bool start()
 	{
@@ -1701,7 +1704,6 @@ private:
 	int fd = -1;
 	std::atomic<bool> stop{false};
 	std::thread th;
-	std::mutex m;
 
 	void run()
 	{
@@ -1843,6 +1845,15 @@ private:
 		if (action.find("#X_AVM-DE_GetHostListPath") != std::string::npos)
 			return reply(c, 200, soap_reply("X_AVM-DE_GetHostListPath",
 				"<NewX_AVM-DE_HostListPath>/devicehostlist.lua?sid=abc</NewX_AVM-DE_HostListPath>"));
+		if (action.find("#X_AVM-DE_WakeOnLANByMACAddress") != std::string::npos) {
+			std::lock_guard<std::mutex> lk(m);
+			const std::string tag = "<NewMACAddress>";
+			auto b = last_soap.find(tag), e = last_soap.find("</NewMACAddress>");
+			if (b == std::string::npos || e == std::string::npos)
+				return reply(c, 500, "");
+			woken.push_back(last_soap.substr(b + tag.size(), e - b - tag.size()));
+			return reply(c, 200, soap_reply("X_AVM-DE_WakeOnLANByMACAddress", ""));
+		}
 		if (action.find("#GetTotalPacketsReceived") != std::string::npos)
 			return reply(c, 200, soap_reply("GetTotalPacketsReceived",
 				"<NewTotalPacketsReceived>1234567</NewTotalPacketsReceived>"));
@@ -2032,6 +2043,91 @@ TEST_F(PluginsTest, FritzboxScript)
 	}
 	EXPECT_EQ(anna, "198.51.100.30\n");
 	EXPECT_EQ(read_file("fritzbox/devices/laptop/active"), "1\n");
+	plugins.cleanup();
+}
+
+// wake on LAN through the box: by the MAC the box lists, or one given
+TEST_F(PluginsTest, FritzboxWake)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "no jsengine";
+	FakeBox box;
+	ASSERT_TRUE(box.start());
+
+	std::string script = (std::filesystem::current_path() / "plugin/fritzbox.js").string();
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ {
+		{ "path", script },
+		{ "options", { { "url", "http://127.0.0.1:" + std::to_string(FakeBox::PORT) },
+			{ "user", "in10d" }, { "password", "secret" },
+			{ "interval", 0.05 },
+			{ "probe_interval", 0 },
+			{ "devices", { "198.51.100.20", "phone-anna", "gone" } },
+			// case does not matter; "gone" is not listed: its MAC given
+			{ "wake", { { "Phone-Anna", "" }, { "gone", "11:22:33:44:55:66" } } } } } } }) } } } });
+	plugins.action(ACT_INITIALIZED);
+
+	// the first poll (wait_file waits up to 5 s)
+	std::string mac = wait_file("fritzbox/devices/phone-anna/mac");
+	for (int i = 0; i < 3 && mac.empty()
+	     && read_file("status/fritzbox").find("http not available") == std::string::npos; i++)
+		mac = wait_file("fritzbox/devices/phone-anna/mac");
+	if (mac.empty()) {
+		std::string st = read_file("status/fritzbox");
+		plugins.cleanup();
+		if (st.find("http not available") != std::string::npos)
+			GTEST_SKIP() << "jsengine built without libcurl";
+		FAIL() << st;
+	}
+	EXPECT_EQ(read_file("fritzbox/devices/phone-anna/wake"), "asleep\n");
+	// not one to wake: nothing to read, writing refused
+	EXPECT_EQ(read_file("fritzbox/devices/198.51.100.20/wake"), "");
+	EXPECT_LT(plugins.file_write("fritzbox/devices/198.51.100.20/wake", "1", 1), 0);
+	EXPECT_LT(plugins.file_write("fritzbox/devices/phone-anna/wake", "maybe", 5), 0);
+	// 0: nothing to do, taken
+	EXPECT_EQ(plugins.file_write("fritzbox/devices/phone-anna/wake", "0", 1), 1);
+
+	auto woken = [&box](size_t n) {
+		for (int i = 0; i < 100; i++) {
+			{
+				std::lock_guard<std::mutex> lk(box.m);
+				if (box.woken.size() >= n)
+					return box.woken;
+			}
+			plugins.action(ACT_PERIODIC_SECOND);
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+		std::lock_guard<std::mutex> lk(box.m);
+		return box.woken;
+	};
+	EXPECT_EQ(plugins.file_write("fritzbox/devices/phone-anna/wake", "1\n", 2), 2);
+	EXPECT_EQ(woken(1), std::vector<std::string>({ "AA:BB:CC:00:00:02" }));
+	EXPECT_EQ(read_file("fritzbox/devices/phone-anna/wake").rfind("wake sent ", 0), 0u)
+		<< read_file("fritzbox/devices/phone-anna/wake");
+	EXPECT_EQ(plugins.file_write("fritzbox/devices/gone/wake", "1", 1), 1);
+	EXPECT_EQ(woken(2), std::vector<std::string>({ "AA:BB:CC:00:00:02", "11:22:33:44:55:66" }));
+
+	// the Devices card: a switch on the rows of those to wake
+	std::string web;
+	for (int i = 0; i < 100 && web.find("wake sent") == std::string::npos; i++) {
+		plugins.action(ACT_PERIODIC_SECOND);
+		char b[16384];
+		int n = plugins.file_read("web/fritzbox", b, sizeof(b));
+		web = n > 0 ? std::string(b, (size_t)n) : "";
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	json cards = json::parse(web, nullptr, false);
+	ASSERT_TRUE(cards.is_array()) << web;
+	int switches = 0;
+	for (const auto& card : cards)
+		if (card.value("title", "") == "Devices")
+			for (const auto& r : card["rows"]) {
+				if (r.contains("switch")) {
+					switches++;
+					EXPECT_EQ(r["switch"], "fritzbox/devices/" + r["label"].get<std::string>() + "/wake");
+				} else
+					EXPECT_EQ(r["label"], "198.51.100.20");
+			}
+	EXPECT_EQ(switches, 2) << web;
 	plugins.cleanup();
 }
 

@@ -268,7 +268,14 @@ forever.
   is below `wlan_off_night` kbit/s (2000) and nothing moved for
   `wlan_quiet` minutes (30) - never sooner than that after it came on.
   While it is off the hold time stands still, so phones that drop off
-  with it do not make anyone leave. Any TR-064 action can be tried by writing it as
+  with it do not make anyone leave. Wake on LAN: the watched devices in
+  `wake` (`["MyCloudEX2Ultra"]`, the MAC from the box's host list, or
+  `{"nas": "00:11:22:33:44:55"}` with one given) get a file
+  `fritzbox/devices/<entry>/wake`; writing 1 has the box wake it
+  (`X_AVM-DE_WakeOnLANByMACAddress`, event `fritzbox device=<entry>
+  wake=1`), reading it gives "wake sent HH:MM", an error or
+  "awake"/"asleep", and its row on the Devices card gets a switch that
+  wakes it. Any TR-064 action can be tried by writing it as
   JSON to `fritzbox/call` and reading the answer from there.
   `status/fritzbox` shows it all. Needs a box user (`user`,
   `password`), "access for applications" on, FRITZ!OS 7.10 or later for

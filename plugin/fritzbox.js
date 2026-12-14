@@ -80,6 +80,12 @@
  *   fritzbox/devices/<entry>/via     how: box (listed active), icmp or
  *                                 tcp (answered a probe)
  *   fritzbox/devices/<entry>/ip, name, mac   as the box lists it
+ *   fritzbox/devices/<entry>/wake  for the devices in the option wake:
+ *                                 write 1 to wake it on LAN through the
+ *                                 box (X_AVM-DE_WakeOnLANByMACAddress),
+ *                                 read "wake sent HH:MM", an error, or
+ *                                 "awake"/"asleep". The MAC is the box's,
+ *                                 or the one given in the option.
  *   fritzbox/devices/list         every device online now, watched or
  *                                 not: "<ip> <mac> <name>" a line, by
  *                                 address; a watched one only a probe
@@ -146,6 +152,7 @@ var OPTIONS = {
 	night: { default: "23:00-06:00", type: "string", doc: "the night, for wlan_off_night" },
 	wlan_quiet: { default: 30, type: "number", min: 0, unit: "min", doc: "nothing moved that long before the WLAN goes off by itself" },
 	wlan: { default: [ 1, 2 ], type: "json", doc: "the WLANConfiguration services fritzbox/wlan switches" },
+	wake: { default: [], type: "json", doc: "watched devices to wake on LAN through the box: [\"MyCloudEX2Ultra\"], or with their MAC: {\"nas\": \"00:11:22:33:44:55\"}" },
 };
 
 /* keep in sync with enum action_code in include/plugin.h */
@@ -167,7 +174,10 @@ const MIN_MS = 60 * 1000;
 const WRAP32 = 4294967296;
 
 const TRAFFIC = [ "rx_bytes", "tx_bytes", "rx_rate", "tx_rate", "rx_avg15", "tx_avg15" ];
-const DEV_FILES = [ "active", "seen", "via", "ip", "name", "mac" ];
+const DEV_FILES = [ "active", "seen", "via", "ip", "name", "mac", "wake" ];
+const MAC_RE = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i;
+/* entry -> {at: ms, error} of the last wake asked for */
+let woken = {};
 const PRESENT_FILE = "fritzbox/devices/present";
 /* entry -> the last probe of it got no answer */
 let probe_failed = {};
@@ -316,6 +326,71 @@ function users()
 function entries()
 {
 	return watched().entries;
+}
+
+/* entry -> MAC given in the option, "" for the box's: the watched
+   devices that may be woken */
+function wake_list()
+{
+	let w = opt("wake", []);
+	if (typeof w == "string") {
+		try {
+			w = JSON.parse(w);
+		} catch (e) {
+			w = w.split(/[\s,]+/);
+		}
+	}
+	let out = {};
+	if (Array.isArray(w)) {
+		for (const e of w)
+			out[String(e).trim().toLowerCase()] = "";
+	} else if (w && typeof w == "object") {
+		for (const e of Object.keys(w))
+			out[e.trim().toLowerCase()] = MAC_RE.test(String(w[e]).trim()) ? String(w[e]).trim() : "";
+	}
+	return out;
+}
+
+/* the MAC to wake an entry with, null: not to be woken, "": not known */
+function wake_mac(e)
+{
+	const w = wake_list();
+	const k = e.toLowerCase();
+	if (!(k in w))
+		return null;
+	if (w[k])
+		return w[k];
+	const d = devs[e];
+	return d && d.mac && MAC_RE.test(d.mac) ? d.mac : "";
+}
+
+function wake(e)
+{
+	const mac = wake_mac(e);
+	if (mac === null)
+		return false;
+	if (!mac) {
+		woken[e] = { at: Date.now(), error: "MAC not known" };
+		ow.log("fritzbox: wake " + e + ": MAC not known");
+		return false;
+	}
+	woken[e] = { at: Date.now(), error: null };
+	soap(HOSTS, "X_AVM-DE_WakeOnLANByMACAddress", { NewMACAddress: mac }, function(err) {
+		if (err) {
+			woken[e].error = err;
+			ow.log("fritzbox: wake " + e + ": " + err);
+		} else
+			ow.event("fritzbox device=" + e + " wake=1 mac=" + mac);
+	});
+	return true;
+}
+
+function wake_text(e)
+{
+	const w = woken[e];
+	if (!w)
+		return "";
+	return (w.error ? "wake failed " + hhmm(w.at) + ": " + w.error : "wake sent " + hhmm(w.at));
 }
 
 /* the WLANConfiguration services to switch, as the box has them */
@@ -910,6 +985,7 @@ function device_files()
 			delete devs[e];
 			delete pres[e];
 			delete told[e];
+			delete woken[e];
 		}
 	for (const e of now)
 		if (!filed.includes(e))
@@ -993,9 +1069,17 @@ function web_panels()
 		let rows = [];
 		for (const e of list) {
 			const p = pres[e], ip = probe_ip(e);
-			rows.push({ label: e, on: present(e, now),
+			let row = { label: e, on: present(e, now),
 				value: (owner[e] || "no user") + " \u00b7 "
-					+ (p ? p.via + " " + hhmm(p.seen) : "not seen") + (ip && ip != e ? " \u00b7 " + ip : "") });
+					+ (p ? p.via + " " + hhmm(p.seen) : "not seen") + (ip && ip != e ? " \u00b7 " + ip : "") };
+			// switching it on wakes it
+			if (wake_mac(e) !== null) {
+				row.switch = "fritzbox/devices/" + e + "/wake";
+				const t = wake_text(e);
+				if (t)
+					row.value += " \u00b7 " + t;
+			}
+			rows.push(row);
 		}
 		cards.push({ title: "Devices", order: 22, rows: rows });
 	}
@@ -1081,6 +1165,8 @@ function onRead(path)
 			return p ? hhmm(p.seen) + "\n" : "";
 		if (f == "via")
 			return p ? p.via + "\n" : "";
+		if (f == "wake")
+			return wake_mac(e) === null ? "" : value(wake_text(e) || (present(e, Date.now()) ? "awake" : "asleep"));
 		if (f == "ip" && !d)
 			return value(probe_ip(e));
 		return d ? value(d[f]) : "";
@@ -1090,6 +1176,18 @@ function onRead(path)
 
 function onWrite(path, data)
 {
+	if (path.startsWith("fritzbox/devices/") && path.endsWith("/wake")) {
+		const e = path.slice("fritzbox/devices/".length, -"/wake".length);
+		const v = String(data).trim().toLowerCase();
+		if (v == "0" || v == "false" || v == "off")
+			return wake_mac(e) !== null;
+		if (v != "1" && v != "true" && v != "on")
+			return false;
+		// before the first poll the box's services are not known yet
+		if (services === null)
+			return false;
+		return wake(e);
+	}
 	if (path == WLAN_FILE) {
 		const v = String(data).trim().toLowerCase();
 		const on = v == "1" || v == "on" || v == "true";
