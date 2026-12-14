@@ -1,6 +1,6 @@
 #pragma once
 #ifdef TESTING
-#include <gtest/gtest_prod.h>
+#include "../test/friends.h"
 #endif
 
 #include "ow_dev.h"
@@ -20,8 +20,7 @@ class ds2450 : public OwDev, public IDS2450 {
 		static const size_t n_table;
 #ifdef TESTING
 		// GTest testing support
-		FRIEND_TEST(FsTest, Ds2450PollNotifiesPlugins);
-		FRIEND_TEST(FsTest, Ds2450VoltAll);
+		TEST_FRIENDS_DS2450
 #endif
 	public:
 		using OwDev::OwDev;

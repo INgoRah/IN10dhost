@@ -1,7 +1,7 @@
 #ifndef _SWITCHHANDLER_H
 #define _SWITCHHANDLER_H
 #ifdef TESTING
-#include <gtest/gtest_prod.h>
+#include "../test/friends.h"
 #endif
 #include <atomic>
 #include <map>
@@ -219,7 +219,7 @@ class SwitchHandler : IFs {
 		static const size_t n_table;
 #ifdef TESTING
 		// GTest testing support
-		FRIEND_TEST(LLSwTest, ll_funcs);
+		TEST_FRIENDS_SWITCH_HANDLER
 #endif
 	public:
 		uint8_t mode = MODE_ALRAM_HANDLING | MODE_ALRAM_POLLING | MODE_AUTO_SWITCH;

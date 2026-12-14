@@ -25,6 +25,28 @@
  * "photo_insecure": true skips the certificate check of that download
  * only (cameras with a self-signed certificate); api.telegram.org is
  * always verified. From a script: ow.notify_photo(url, caption).
+ *
+ * Receiving ("receive": true): a second thread long-polls getUpdates
+ * and takes text messages of the configured chat only, anything else
+ * is ignored. The first word picks a route; the rest of the message is
+ * written to its file, or the route's fixed value is:
+ *
+ *   "routes": { "s":  "alexa/say",
+ *               "l":  "29.0702F8FD66775E/level.0",
+ *               "p":  { "file": "presence/run", "value": "1" } },
+ *   "default": "alexa/announce"
+ *
+ *   "s Küche: Essen ist fertig"  -> alexa/say gets "Küche: Essen ist fertig"
+ *   "/l 30"                      -> level.0 gets "30"
+ *   "Bin in 10 Minuten da"       -> alexa/announce gets the whole text
+ *
+ * Words match without case, a leading "/" and an "@botname" suffix, so
+ * Telegram bot commands work too. "?" or "/help" answers with the
+ * routes. An empty "default" ignores messages without a route. A write
+ * that fails is answered in the chat. Messages older than 5 minutes
+ * (sent while in10dfs was down) are dropped. Only one client may poll
+ * a bot: if another one does (an ioBroker telegram adapter), Telegram
+ * answers 409 and the status shows it.
  */
 #include <algorithm>
 #include <atomic>
@@ -34,6 +56,7 @@
 #include <deque>
 #include <format>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <curl/curl.h>
@@ -48,6 +71,11 @@
 #define MAX_TEXT 4096
 /* tries for one message before it is dropped */
 #define MAX_TRIES 3
+/* getUpdates waits this long for a message */
+#define POLL_WAIT 25
+/* messages older than this are not acted on */
+#define MAX_AGE 300
+#define MAX_INBOX 20
 
 class Telegram : public Plugin {
 private:
@@ -58,6 +86,15 @@ private:
 	int min_interval_ms = 1100;
 	size_t max_queue = 20;
 	bool photo_insecure = false;
+	std::string api = "https://api.telegram.org";
+	bool receive = false;
+	/* first word -> file, and the fixed value ("" = rest of the text) */
+	struct Route {
+		std::string file;
+		std::string value;
+	};
+	std::map<std::string, Route> routes;
+	std::string fallback = "alexa/announce";
 
 	mutable std::mutex mtx;
 	std::condition_variable cv;
@@ -68,6 +105,12 @@ private:
 	};
 	std::deque<Item> queue;
 	std::thread worker;
+	std::thread poller;
+	/* received texts, handled in action() */
+	std::deque<std::string> inbox;
+	long long next_update = 0;
+	unsigned received = 0, routed = 0, ignored = 0;
+	std::string poll_error;
 	std::atomic<bool> stop{false};
 	bool curl_ready = false;
 	unsigned sent = 0, failed = 0, dropped = 0;
@@ -152,8 +195,8 @@ private:
 	   caption of the picture. Returns the HTTP status, 0 when there was
 	   no answer; err gets the reason. The token is part of the URL and
 	   so is never logged, curl's own error text does not contain it. */
-	long post(const std::string& tok, const std::string& chat, const std::string& text,
-		const std::string* image, std::string& err)
+	long post(const std::string& base, const std::string& tok, const std::string& chat,
+		const std::string& text, const std::string* image, std::string& err)
 	{
 		CURL* c = curl_easy_init();
 		char errbuf[CURL_ERROR_SIZE] = "";
@@ -163,7 +206,7 @@ private:
 			err = "curl_easy_init failed";
 			return 0;
 		}
-		std::string url = "https://api.telegram.org/bot" + tok +
+		std::string url = base + "/bot" + tok +
 			(image ? "/sendPhoto" : "/sendMessage");
 		std::string body;
 		curl_mime* mime = nullptr;
@@ -248,7 +291,7 @@ private:
 	{
 		for (;;) {
 			Item item;
-			std::string tok, chat;
+			std::string tok, chat, base;
 			bool insecure;
 			int gap;
 			{
@@ -260,6 +303,7 @@ private:
 				queue.pop_front();
 				tok = token;
 				chat = chat_id;
+				base = api;
 				insecure = photo_insecure;
 				gap = min_interval_ms;
 			}
@@ -282,7 +326,7 @@ private:
 			bool ok = false;
 			for (int i = 0; i < MAX_TRIES && !stop; i++) {
 				err.clear();
-				long code = post(tok, chat, item.text, img, err);
+				long code = post(base, tok, chat, item.text, img, err);
 				if (code == 200) {
 					ok = true;
 					break;
@@ -313,6 +357,219 @@ private:
 		}
 	}
 
+	/* One getUpdates call. Returns the HTTP status, 0 when there was no
+	   answer; body gets the answer. */
+	long get_updates(const std::string& base, const std::string& tok, long long offset,
+		std::string& body, std::string& err)
+	{
+		CURL* c = curl_easy_init();
+		char errbuf[CURL_ERROR_SIZE] = "";
+		long code = 0;
+
+		if (c == nullptr) {
+			err = "curl_easy_init failed";
+			return 0;
+		}
+		std::string url = std::format("{}/bot{}/getUpdates?timeout={}&offset={}"
+			"&allowed_updates=%5B%22message%22%2C%22channel_post%22%5D",
+			base, tok, POLL_WAIT, offset);
+		CURLcode rc = CURLE_OK;
+		auto set = [&](CURLoption opt, auto val) {
+			CURLcode r = curl_easy_setopt(c, opt, val);
+			if (rc == CURLE_OK)
+				rc = r;
+		};
+		set(CURLOPT_URL, url.c_str());
+		set(CURLOPT_CONNECTTIMEOUT, 5L);
+		set(CURLOPT_TIMEOUT, (long)POLL_WAIT + 10);
+		set(CURLOPT_NOSIGNAL, 1L);
+		set(CURLOPT_WRITEFUNCTION, collect);
+		set(CURLOPT_WRITEDATA, &body);
+		set(CURLOPT_ERRORBUFFER, errbuf);
+		set(CURLOPT_NOPROGRESS, 0L);
+		set(CURLOPT_XFERINFOFUNCTION, progress);
+		set(CURLOPT_XFERINFODATA, this);
+		if (rc == CURLE_OK)
+			rc = curl_easy_perform(c);
+		if (rc == CURLE_OK)
+			rc = curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+		if (rc != CURLE_OK)
+			err = errbuf[0] ? errbuf : curl_easy_strerror(rc);
+		curl_easy_cleanup(c);
+
+		return code;
+	}
+
+	/* a chat id is a number in the answer and a string in the config */
+	static std::string id_str(const json& j)
+	{
+		if (j.is_string())
+			return j.get<std::string>();
+		if (j.is_number_integer())
+			return std::to_string(j.get<long long>());
+		return "";
+	}
+
+	/* takes the texts of the own chat out of a getUpdates answer */
+	void take(const json& res, const std::string& chat)
+	{
+		long long now = std::chrono::duration_cast<std::chrono::seconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count();
+
+		for (const auto& u : res) {
+			if (!u.is_object() || !u.contains("update_id") || !u["update_id"].is_number_integer())
+				continue;
+			long long id = u["update_id"].get<long long>();
+			std::lock_guard<std::mutex> lk(mtx);
+			next_update = std::max(next_update, id + 1);
+			const char* kind = u.contains("message") ? "message" : "channel_post";
+			if (!u.contains(kind) || !u[kind].is_object())
+				continue;
+			const json& m = u[kind];
+			std::string from = m.contains("chat") && m["chat"].is_object() && m["chat"].contains("id")
+				? id_str(m["chat"]["id"]) : "";
+			long long date = m.contains("date") && m["date"].is_number_integer() ? m["date"].get<long long>() : 0;
+			if (from.empty() || from != chat || !m.contains("text") || !m["text"].is_string()
+				|| now - date > MAX_AGE) {
+				ignored++;
+				continue;
+			}
+			received++;
+			if (inbox.size() >= MAX_INBOX)
+				inbox.pop_front();
+			inbox.push_back(m["text"].get<std::string>());
+		}
+	}
+
+	void poll_run()
+	{
+		while (!stop) {
+			std::string tok, chat, base;
+			bool on;
+			long long offset;
+			{
+				std::lock_guard<std::mutex> lk(mtx);
+				tok = token;
+				chat = chat_id;
+				base = api;
+				on = receive;
+				offset = next_update;
+			}
+			if (!on || tok.empty() || chat.empty()) {
+				if (nap(std::chrono::seconds(5)))
+					return;
+				continue;
+			}
+			std::string body, err;
+			long code = get_updates(base, tok, offset, body, err);
+			if (stop)
+				return;
+			json j = code == 200 ? json::parse(body, nullptr, false) : json();
+			if (code == 200 && j.is_object() && j.contains("result") && j["result"].is_array()) {
+				take(j["result"], chat);
+				std::lock_guard<std::mutex> lk(mtx);
+				poll_error.clear();
+				continue;
+			}
+			if (code == 409)
+				err = "another client polls this bot (409)";
+			else if (code != 0)
+				err = std::format("HTTP {}", code);
+			bool fresh;
+			{
+				std::lock_guard<std::mutex> lk(mtx);
+				fresh = poll_error != err;
+				poll_error = err;
+			}
+			if (fresh)
+				logger->warn(std::format("telegram: receive: {}", err));
+			if (nap(std::chrono::seconds(code == 409 ? 30 : 10)))
+				return;
+		}
+	}
+
+	/* a reply in the chat, past the file so no lock of the daemon is
+	   needed; mtx held by the caller */
+	void reply_locked(const std::string& text)
+	{
+		if (queue.size() >= max_queue) {
+			queue.pop_front();
+			dropped++;
+		}
+		queue.push_back(Item{ text, "" });
+	}
+
+	static std::string trim(const std::string& s)
+	{
+		size_t b = s.find_first_not_of(" \t\r\n");
+		if (b == std::string::npos)
+			return "";
+		return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
+	}
+
+	/* "/S@MyBot" -> "s" */
+	static std::string word_key(std::string w)
+	{
+		if (!w.empty() && w[0] == '/')
+			w.erase(0, 1);
+		size_t at = w.find('@');
+		if (at != std::string::npos)
+			w.resize(at);
+		std::transform(w.begin(), w.end(), w.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+		return w;
+	}
+
+	/* routes one received text; runs in action(), where writing the
+	   files of the daemon and of other plugins is allowed */
+	void dispatch(const std::string& in)
+	{
+		std::string text = trim(in);
+		if (text.empty())
+			return;
+		size_t sp = text.find_first_of(" \t\n");
+		std::string key = word_key(text.substr(0, sp));
+		std::string rest = sp == std::string::npos ? "" : trim(text.substr(sp));
+		std::string file, value;
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			if (key == "?" || key == "help" || key == "start") {
+				std::string h = "Routes:";
+				for (const auto& [k, r] : routes)
+					h += std::format("\n{} -> {}{}", k, r.file,
+						r.value.empty() ? " <text>" : " = " + r.value);
+				h += fallback.empty() ? "\nother text: ignored" : "\nother text -> " + fallback;
+				reply_locked(h);
+				cv.notify_all();
+				return;
+			}
+			auto it = routes.find(key);
+			if (it != routes.end()) {
+				file = it->second.file;
+				value = it->second.value.empty() ? rest : it->second.value;
+			} else {
+				file = fallback;
+				value = text;
+			}
+			if (file.empty()) {
+				ignored++;
+				reply_locked(std::format("unknown: {}", key));
+				cv.notify_all();
+				return;
+			}
+		}
+		int r = value.empty() ? -EINVAL : files ? files->file_write(file, value.data(), value.size()) : -ENOENT;
+		std::lock_guard<std::mutex> lk(mtx);
+		if (r >= 0) {
+			routed++;
+			logger->info(std::format("telegram: received -> {}", file));
+			return;
+		}
+		ignored++;
+		logger->warn(std::format("telegram: received -> {} failed: {}", file, std::strerror(-r)));
+		reply_locked(std::format("{}: {}", file, value.empty() ? "no text" : std::strerror(-r)));
+		cv.notify_all();
+	}
+
 public:
 	void info() override {
 		std::cout << "Telegram Version 1.0" << std::endl;
@@ -331,6 +588,7 @@ public:
 		}
 		stop = false;
 		worker = std::thread([this] { run(); });
+		poller = std::thread([this] { poll_run(); });
 		logger->debug("telegram: initialized");
 	}
 
@@ -343,6 +601,8 @@ public:
 		cv.notify_all();
 		if (worker.joinable())
 			worker.join();
+		if (poller.joinable())
+			poller.join();
 		if (files) {
 			files->file_remove(this, SEND_FILE);
 			files->file_remove(this, PHOTO_FILE);
@@ -363,6 +623,14 @@ public:
 		j["min_interval_ms"] = min_interval_ms;
 		j["max_queue"] = max_queue;
 		j["photo_insecure"] = photo_insecure;
+		j["receive"] = receive;
+		json r = json::object();
+		for (const auto& [k, v] : routes)
+			r[k] = v.value.empty() ? json(v.file) : json{ { "file", v.file }, { "value", v.value } };
+		j["routes"] = r;
+		j["default"] = fallback;
+		if (api != "https://api.telegram.org")
+			j["api"] = api;
 		return j;
 	}
 
@@ -378,10 +646,40 @@ public:
 		min_interval_ms = std::clamp(j.value("min_interval_ms", min_interval_ms), 0, 60000);
 		max_queue = (size_t)std::clamp(j.value("max_queue", (int)max_queue), 1, 1000);
 		photo_insecure = j.value("photo_insecure", photo_insecure);
+		if (j.contains("receive") && j["receive"].is_boolean())
+			receive = j["receive"].get<bool>();
+		if (j.contains("default") && j["default"].is_string())
+			fallback = j["default"].get<std::string>();
+		if (j.contains("api") && j["api"].is_string())
+			api = j["api"].get<std::string>();
+		if (j.contains("routes") && j["routes"].is_object()) {
+			routes.clear();
+			for (const auto& [k, v] : j["routes"].items()) {
+				Route r;
+				if (v.is_string()) {
+					r.file = v.get<std::string>();
+				} else if (v.is_object() && v.contains("file") && v["file"].is_string()) {
+					r.file = v["file"].get<std::string>();
+					if (v.contains("value"))
+						r.value = v["value"].is_string() ? v["value"].get<std::string>() : v["value"].dump();
+				}
+				if (!r.file.empty())
+					routes[word_key(k)] = r;
+			}
+		}
 	}
 
-	int action(const ActionEvent&) override
+	int action(const ActionEvent& ev) override
 	{
+		if (ev.code != ACT_PERIODIC_SECOND)
+			return 0;
+		std::deque<std::string> in;
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			in.swap(inbox);
+		}
+		for (const auto& t : in)
+			dispatch(t);
 		return 0;
 	}
 
@@ -395,6 +693,11 @@ public:
 			s = std::format("sent {} failed {} dropped {} queued {}\n", sent, failed, dropped, queue.size());
 			if (!last_error.empty())
 				s += "last error: " + last_error + "\n";
+			if (receive) {
+				s += std::format("received {} routed {} ignored {}\n", received, routed, ignored);
+				if (!poll_error.empty())
+					s += "receive error: " + poll_error + "\n";
+			}
 		}
 		if (s.size() > size)
 			s.resize(size);
@@ -445,7 +748,8 @@ public:
 			}
 			queue.push_back(std::move(item));
 		}
-		cv.notify_one();
+		/* the poller waits on cv too */
+		cv.notify_all();
 		return (int)size;
 	}
 };
