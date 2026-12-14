@@ -892,6 +892,111 @@ TEST_F(DevTest, Ds1820TempEvent)
 	dev->name = "";
 }
 
+/* open window detection, replaying the living room on 2026-12-11
+   (airing at about 18:27, closed about 18:33) */
+TEST_F(DevTest, Ds1820Window)
+{
+	ds1820 dev("28.0701F8FE6677C9");
+	dev.name = "wohnzimmer";
+	dev.room = "wohnzimmer";
+	auto t0 = HrClock::now();
+	// seconds after 18:00, temperature, humidity
+	auto at = [&](int secs, float temp, int hum) {
+		testing::internal::CaptureStdout();
+		dev.window_check(temp, hum, t0 + std::chrono::seconds(secs));
+		return testing::internal::GetCapturedStdout();
+	};
+	auto hm = [](int h, int m, int s) { return (h - 18) * 3600 + m * 60 + s; };
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::EVENT);
+
+	EXPECT_EQ(at(hm(18, 2, 47), 21.1875f, 49), "");
+	EXPECT_EQ(at(hm(18, 10, 47), 21.25f, 49), "");
+	EXPECT_EQ(at(hm(18, 14, 47), 21.1875f, 50), "");
+	EXPECT_EQ(at(hm(18, 22, 47), 21.25f, 50), "");
+	EXPECT_EQ(at(hm(18, 26, 47), 21.1875f, 47), "");
+	// the drop: not yet, the next reading has to agree
+	EXPECT_EQ(at(hm(18, 30, 47), 20.1875f, 33), "");
+	EXPECT_FALSE(dev.window_get());
+	EXPECT_EQ(at(hm(18, 31, 35), 20.125f, 36),
+		"<5>window room=wohnzimmer dev=wohnzimmer open=1 drop=1.12 hum=50>33\n");
+	EXPECT_TRUE(dev.window_get());
+	EXPECT_EQ(at(hm(18, 32, 23), 20.0625f, 37), "");
+	EXPECT_EQ(at(hm(18, 33, 11), 20.125f, 37), "");
+	// rose twice after the lowest: closed
+	EXPECT_EQ(at(hm(18, 37, 11), 20.25f, 40),
+		"<5>window room=wohnzimmer dev=wohnzimmer open=0 minutes=5\n");
+	EXPECT_FALSE(dev.window_get());
+	// warming up again: nothing
+	EXPECT_EQ(at(hm(18, 41, 11), 20.375f, 42), "");
+	EXPECT_EQ(at(hm(19, 29, 11), 21.0625f, 45), "");
+
+	// a heating that is off: slow, 0.3 K an hour
+	int t = hm(20, 0, 0);
+	std::string out;
+	for (int i = 0; i < 30; i++)
+		out += at(t + i * 240, 21.0f - i * 0.005f, 45);
+	EXPECT_EQ(out, "");
+	// one bad reading
+	t += 30 * 240;
+	EXPECT_EQ(at(t, 19.5f, 45), "");
+	EXPECT_EQ(at(t + 240, 20.85f, 45), "");
+	EXPECT_FALSE(dev.window_get());
+
+	// without humidity (a real DS18B20): 0.5 K is not enough, 0.7 K is
+	ds1820 plain("28.0501FAFE6677A0");
+	plain.room = "buero";
+	auto pat = [&](int secs, float temp) {
+		testing::internal::CaptureStdout();
+		plain.window_check(temp, -1, t0 + std::chrono::seconds(secs));
+		return testing::internal::GetCapturedStdout();
+	};
+	pat(0, 20.0f);
+	pat(240, 19.5f);
+	pat(300, 19.5f);
+	EXPECT_FALSE(plain.window_get());
+	pat(1200, 20.0f);
+	pat(1440, 19.3f);
+	EXPECT_NE(pat(1500, 19.2f).find("open=1 drop=0.80"), std::string::npos);
+	// still open after 30 minutes without a new low? no: closed after
+	// 10 minutes flat
+	EXPECT_NE(pat(1500 + 600, 19.2f).find("open=0"), std::string::npos);
+
+	// open for long: falling on and on
+	plain.win_hold = {};
+	int s = 10000;
+	pat(s, 20.0f);
+	pat(s + 240, 19.2f);
+	pat(s + 300, 19.1f);
+	EXPECT_TRUE(plain.window_get());
+	out.clear();
+	for (int i = 1; i <= 8; i++)
+		out += pat(s + 300 + i * 240, 19.1f - i * 0.1f);
+	EXPECT_NE(out.find("open=1 long=1 minutes=32"), std::string::npos) << out;
+
+	// switched off: closes, and detects nothing
+	plain.window_drop = 0;
+	EXPECT_NE(pat(s + 3000, 18.0f).find("open=0"), std::string::npos);
+	pat(s + 9000, 20.0f);
+	pat(s + 9240, 17.0f);
+	pat(s + 9300, 17.0f);
+	EXPECT_FALSE(plain.window_get());
+
+	// the settings are saved and loaded
+	json j = dev.to_json();
+	EXPECT_FLOAT_EQ(j.at("window_drop").get<float>(), DS1820_WINDOW_DROP);
+	j["window_drop"] = 0.8;
+	j["window_hum"] = 5;
+	j["window_span"] = 900;
+	ds1820 loaded;
+	loaded.from_json(j);
+	EXPECT_FLOAT_EQ(loaded.window_drop, 0.8f);
+	EXPECT_EQ(loaded.window_hum, 5);
+	EXPECT_EQ(loaded.window_span, 900);
+
+	logger.set_level(lvl);
+}
+
 // the humidity an owSlave sends in the scratchpad; a real DS18B20 has
 // 0xff in that byte, which is no humidity
 TEST_F(DevTest, Ds1820Humidity)

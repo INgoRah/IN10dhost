@@ -2226,6 +2226,67 @@ TEST_F(PluginsTest, FritzboxPresence)
 	plugins.cleanup();
 }
 
+// a device with a hold of its own (a TV): away soon after its probes
+// fail, even while the box still lists it as active
+TEST_F(PluginsTest, FritzboxOwnHold)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "no jsengine";
+	FakeBox box;
+	ASSERT_TRUE(box.start());
+	std::string script = (std::filesystem::current_path() / "plugin/fritzbox.js").string();
+	// hold of all 1 min; the laptop (198.51.100.20, no answer here) and
+	// 127.0.0.1 (answers) 0.1 min = 6 s, longer than a probe round
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ {
+		{ "path", script },
+		{ "options", { { "url", "http://127.0.0.1:" + std::to_string(FakeBox::PORT) },
+			{ "user", "in10d" }, { "password", "secret" },
+			// the box asked every 3 s, more often than the hold
+			{ "interval", 0.05 }, { "hold", 1 },
+			{ "probe_interval", 1 }, { "probe_ports", { 1 } },
+			{ "holds", { { "LAPTOP", 0.1 }, { "127.0.0.1", 0.1 } } },
+			{ "devices", { "laptop", "127.0.0.1" } } } } } }) } } } });
+	plugins.action(ACT_INITIALIZED);
+	std::string rx = wait_file("fritzbox/rx_bytes");
+	if (rx.empty()) {
+		std::string st = read_file("status/fritzbox");
+		plugins.cleanup();
+		if (st.find("http not available") != std::string::npos)
+			GTEST_SKIP() << "jsengine built without libcurl";
+		FAIL() << st;
+	}
+	// both there once the first probes are in (the laptop by the box)
+	auto wait_for = [](const std::string& f, const std::string& want) {
+		std::string v;
+		for (int i = 0; i < 160 && v != want; i++) {
+			v = wait_file(f);
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+		return v;
+	};
+	EXPECT_EQ(wait_for("fritzbox/devices/127.0.0.1/active", "1\n"), "1\n");
+	EXPECT_EQ(read_file("fritzbox/devices/laptop/via"), "box\n");
+	// listed on the box all the time, but its probes fail: away
+	std::string away;
+	for (int i = 0; i < 400 && away != "0\n"; i++) {
+		away = wait_file("fritzbox/devices/laptop/active");
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_EQ(away, "0\n");
+	EXPECT_TRUE(box.laptop_on);
+	// and stays away, though the box lists it at every poll; the one
+	// that answers stays
+	bool stayed = true, kept = true;
+	for (int i = 0; i < 100; i++) {
+		stayed = stayed && wait_file("fritzbox/devices/laptop/active") == "0\n";
+		kept = kept && read_file("fritzbox/devices/127.0.0.1/active") == "1\n";
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	EXPECT_TRUE(stayed);
+	EXPECT_TRUE(kept);
+	plugins.cleanup();
+}
+
 // polls the plugins until f() holds, at most ms
 static bool wait_until(const std::function<bool()>& f, int ms)
 {

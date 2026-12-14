@@ -161,10 +161,25 @@ temp dev=Office val=21.44
 - `input`: a press of a button, motion or contact (latch), whether a
   switch acts on it or not. `press`: `short`, `long` (released) or
   `hold` (long, started); `level`: the sensed level read with it.
-- `output`: a plain output switched, by whatever (switch, timer,
-  file system, plugin).
+- `output`: an output switched, by whatever (switch, timer, file
+  system, plugin, or the owSlave itself). A PWM output also has
+  `level` (percent), a dimmed light is `on=1`.
 - `temp`: a DS18x20 reading, at most every 15 minutes, when it moved
   by 0.2 °C since the last one, else hourly.
+- `window`: a temperature sensor saw a window open, `window
+  room=wohnzimmer dev=wohnzimmer open=1 drop=1.12 hum=50>33`, closed
+  `open=0 minutes=5`, and open for 30 minutes `open=1 long=1
+  minutes=30` (see [open window](#open-window)).
+- `power`: the electricity the power meter (Arduino) counted, at the
+  end of each hour, `power hour=13 wh=420 total=8651132` for 13:00 to
+  14:00, and at midnight for the day, `power day=2026-12-11 wh=9100
+  total=…`. `partial=1`: in10dfs did not run all of that time (started
+  within it, or was down for more than 2 minutes), so it is less than
+  was used. The last ones can be read from the meter's files
+  `power_last_hour` and `power_last_day` (Wh), e.g.
+  `cat /mnt/1wire/AD.0900F8FF6677E2/power_last_day`; where the running
+  hour and day started is saved with the config, so a restart does not
+  cut them short.
 
 Scripts add their own with `ow.event()`, e.g. `ow.event("presence
 count=2")`.
@@ -208,6 +223,34 @@ or a `fast_delta` of 0 switches it off:
 ```json
 {"type": "ds1820", "bus": 1, "rom": "28.0501FAFE6677A0", "id": 0,
  "name": "living room", "poll": 60, "fast_delta": 0.2, "fast_factor": 5}
+```
+
+### open window
+
+A window opened in the cold season shows as a sudden drop: about 1 K
+within minutes, and with an owSlave's humidity a drop of 10 % and more
+at the same time (the cold air outside is dry). A heating switched
+off cools a room by a few tenths an hour, so the speed tells them
+apart. Each sensor watches its readings for that:
+
+- open: a reading `window_drop` K (default 0.6) below the highest of
+  the last `window_span` seconds (600), falling at least 0.1 K a
+  minute; with a humidity drop of `window_hum` % (8) at the same time
+  2/3 of the drop do. The next reading has to agree, so one bad
+  reading does not count.
+- closed: it rose twice in a row after its lowest, or made no new low
+  for 10 minutes. For 15 minutes after, while the room warms up again,
+  no window is detected.
+
+`<sensor>/window` and `/rooms/<room>/window` (any sensor of that room)
+read 1 while it is open. It is an event (see [events](#events)) and an
+`ACT_DEV_CHANGE` for the plugins with `{"rom", "room", "window": true}`
+or `false`; the web page shows "🪟 open" at the room. `window_drop: 0`
+switches it off, e.g. for a sensor near a door or the stove:
+
+```json
+{"type": "ds1820", "rom": "28.0701F8FE6677C9", "room": "wohnzimmer",
+ "window_drop": 0.6, "window_hum": 8, "window_span": 600}
 ```
 
 An alarm of the device (TH/TL; an owSlave also raises one on each
@@ -371,6 +414,7 @@ case-insensitively, `rooms/Kitchen` is `rooms/kitchen`:
 ```sh
 cat /mnt/1wire/rooms/kitchen/list    # <rom>.<pin>  role  on|off  name
 cat /mnt/1wire/rooms/kitchen/dark    # 1 dark, 0 day, as its switches see it
+cat /mnt/1wire/rooms/kitchen/window  # 1 while a sensor of the room sees an open window
 echo 1 > /mnt/1wire/rooms/kitchen/dark      # its own flag, whatever the astro flag says
 echo auto > /mnt/1wire/rooms/kitchen/dark   # follow /switches/dark again
 ```

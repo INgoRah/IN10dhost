@@ -33,7 +33,7 @@ int split(std::string path, std::string& room, std::string& file)
 	if (slash == std::string::npos)
 		return L_ROOM;
 	file = path.substr(slash + 1);
-	if (file != "dark" && file != "list")
+	if (file != "dark" && file != "list" && file != "window")
 		return -ENOENT;
 	return L_FILE;
 }
@@ -52,6 +52,8 @@ std::string content(const std::string& room, const std::string& file)
 {
 	if (file == "dark")
 		return ow.is_dark(room) ? "1\n" : "0\n";
+	if (file == "window")
+		return ow.window_open(room) ? "1\n" : "0\n";
 	return list_text(ow.room_pins(room));
 }
 
@@ -83,6 +85,7 @@ int dir(const std::string& path, std::vector<std::string>& names)
 	} else if (level == L_ROOM) {
 		names.push_back("dark");
 		names.push_back("list");
+		names.push_back("window");
 	} else {
 		return level == L_FILE ? -ENOTDIR : level;
 	}
@@ -118,7 +121,7 @@ int write(const std::string& path, const char* buf, size_t size)
 		return -EISDIR;
 	if (level != L_FILE)
 		return level;
-	if (file == "list")
+	if (file == "list" || file == "window")
 		return -EPERM;
 	std::string s(buf, size);
 	while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == '\0'))

@@ -242,7 +242,12 @@ forever.
   the box lists it active or it answers a probe from the board
   (`ow.probe()`, every `probe_interval` seconds, 60) - also behind
   another router or mesh - and away only after `hold` minutes (15)
-  without either, for iPhones that drop off the WLAN while asleep;
+  without either, for iPhones that drop off the WLAN while asleep.
+  A device that answers a ping while it is on (a TV, a PC) can have a
+  shorter hold of its own, `holds` (`{"TELEFUNKEN-TV": 2}`): it is away
+  that many minutes plus at most one `probe_interval` after it went
+  off, and a failed probe then counts more than the box, which lists a
+  device that is off as active for minutes;
   `fritzbox/devices/present` lists the ones present; with `users`
   (`{"anna": ["phone-anna", "watch-anna"], ...}`, their devices watched
   too) `fritzbox/users/<user>/present` and `since`, `fritzbox/users/home`

@@ -52,6 +52,8 @@ const FsEntry<Ard_i2c> Ard_i2c::table[] = {
 	// power_total before power: rows match as substrings of the path,
 	// so "power" would also claim .../power_total
 	{ "power_total", 8, 0, false, nullptr, nullptr, &Ard_i2c::r_pow_total, &Ard_i2c::w_pow_total },
+	{ "power_last_hour", 8, 0, false, nullptr, nullptr, &Ard_i2c::r_last_hour, nullptr },
+	{ "power_last_day", 8, 0, false, nullptr, nullptr, &Ard_i2c::r_last_day, nullptr },
 	{ "power", 4, 0, false, nullptr, nullptr, &Ard_i2c::r_power, nullptr },
 	{ "test", 2, 0, false, nullptr, nullptr, nullptr, &Ard_i2c::w_test },
 	{ "int_min", 6, 0, false, nullptr, nullptr, &Ard_i2c::r_int_min, nullptr },
@@ -65,6 +67,13 @@ json Ard_i2c::to_json() const {
 	json j = OwDev::to_json(); // Get base class fields
 	j["mode"] = mode; // Add specific field
 	j["power_total"] = power_total; // Add specific field
+	// where the running hour and day started, see energy_tick()
+	if (!day_key.empty())
+		j["energy"] = {
+			{ "hour", hour_key }, { "hour_start", hour_start }, { "hour_partial", hour_partial },
+			{ "day", day_key }, { "day_start", day_start }, { "day_partial", day_partial },
+			{ "last_hour", last_hour_wh }, { "last_day", last_day_wh },
+			{ "saved", (long long)std::time(nullptr) } };
 
 	return j;
 };
@@ -77,6 +86,103 @@ void Ard_i2c::from_json(const json& j) {
 	}
 	if (j.contains("power_total")) {
 		j.at("power_total").get_to(power_total);
+	}
+	auto e = j.find("energy");
+	if (e != j.end() && e->is_object()) {
+		auto str = [&](const char* k, std::string& v) {
+			auto it = e->find(k);
+			if (it != e->end() && it->is_string())
+				v = it->get<std::string>();
+		};
+		auto num = [&](const char* k, int& v) {
+			auto it = e->find(k);
+			if (it != e->end() && it->is_number_integer())
+				v = it->get<int>();
+		};
+		auto flag = [&](const char* k, bool& v) {
+			auto it = e->find(k);
+			if (it != e->end() && it->is_boolean())
+				v = it->get<bool>();
+		};
+		str("hour", hour_key);
+		str("day", day_key);
+		num("hour_start", hour_start);
+		num("day_start", day_start);
+		num("last_hour", last_hour_wh);
+		num("last_day", last_day_wh);
+		flag("hour_partial", hour_partial);
+		flag("day_partial", day_partial);
+		auto it = e->find("saved");
+		if (it != e->end() && it->is_number_integer())
+			saved_at = it->get<long long>();
+	}
+}
+
+void Ard_i2c::energy_tick(std::time_t now)
+{
+	auto lk = lock();
+	auto key = [](std::time_t t, const char* fmt) {
+		std::tm tm{};
+		char b[16];
+		localtime_r(&t, &tm);
+		std::strftime(b, sizeof(b), fmt, &tm);
+		return std::string(b);
+	};
+	std::string h = key(now, "%FT%H"), d = key(now, "%F");
+	// an hour/day only counts when it is the one right before: one
+	// saved before a longer stop missed what happened meanwhile
+	std::string prev_h = key(now - 3600, "%FT%H");
+	std::tm y{};
+	localtime_r(&now, &y);
+	y.tm_mday -= 1;
+	y.tm_hour = 12;
+	y.tm_isdst = -1;
+	std::string prev_d = key(std::mktime(&y), "%F");
+	// the first call after a start: an end that is past now was not
+	// seen, what was counted up to it is less than all
+	bool first = !ticked;
+	ticked = true;
+	// in10dfs was down longer than a restart takes: impulses of that
+	// time are missing in the running hour/day
+	if (first && (saved_at == 0 || now - saved_at > 120)) {
+		if (hour_key == h)
+			hour_partial = true;
+		if (day_key == d)
+			day_partial = true;
+	}
+
+	auto line = [this](const char* what, const std::string& when, int start, bool partial) {
+		if (start < 0 || power_total < start)
+			return -1;
+		int wh = power_total - start;
+		logger.event("power" + Logger::kv(what, when) +
+			Logger::kv("wh", std::to_string(wh)) +
+			Logger::kv("total", std::to_string(power_total)) +
+			(partial ? Logger::kv("partial", "1") : ""));
+		return wh;
+	};
+	if (hour_key != h) {
+		bool seen = hour_key == prev_h;
+		if (seen) {
+			int wh = line("hour", hour_key.substr(11, 2), hour_start, hour_partial || first);
+			if (wh >= 0)
+				last_hour_wh = wh;
+		}
+		// its start was seen only when the hour before ended here
+		hour_partial = !seen || first;
+		hour_key = h;
+		hour_start = power_total;
+	}
+	if (day_key != d) {
+		bool seen = day_key == prev_d;
+		if (seen) {
+			int wh = line("day", day_key, day_start, day_partial || first);
+			if (wh >= 0)
+				last_day_wh = wh;
+		}
+		day_partial = !seen || first;
+		day_key = d;
+		day_start = power_total;
 	}
 }
 
@@ -587,6 +693,24 @@ bool Ard_i2c::meter_get(int& w, int& total) const
 	int cap = since > 0 ? (int)std::lround(2.0 * 3600 / since) : power;
 	w = std::min(power, cap);
 	return true;
+}
+
+int Ard_i2c::r_last_hour(char* buf, size_t, bool, int)
+{
+	auto lk = lock();
+	if (last_hour_wh < 0)
+		return -ENODATA;
+	std::sprintf(buf, "%d", last_hour_wh);
+	return std::strlen(buf);
+}
+
+int Ard_i2c::r_last_day(char* buf, size_t, bool, int)
+{
+	auto lk = lock();
+	if (last_day_wh < 0)
+		return -ENODATA;
+	std::sprintf(buf, "%d", last_day_wh);
+	return std::strlen(buf);
 }
 
 int Ard_i2c::r_power(char* buf, size_t, bool, int)
