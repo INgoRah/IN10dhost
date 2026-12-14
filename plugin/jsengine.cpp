@@ -1776,7 +1776,8 @@ public:
 			}
 			node = &(*node)[path[i]];
 		}
-		if (node->is_object())
+		if (node->is_object() && schema_at(sc->schema,
+				std::vector<std::string>(path.begin() + 2, path.end())) == nullptr)
 			return -EISDIR;
 		*node = value;
 		return 0;

@@ -528,6 +528,10 @@ function heatRoom(h, r) {
 				: (x.want ? "would be on" : "would be off") + (x.on === null ? "" : ", is " + (x.on ? "on" : "off"))));
 		card.append(row);
 	}
+	if (r.control === "pwm" && r.cycle_at)
+		card.append(el("p", "sub", "cycle from " + r.cycle_at + ": " + r.cycle_on + " min on ("
+			+ Math.round((r.duty || 0) * 100) + " %), expected " + fmtTemp(r.pred)
+			+ (r.slope !== null && r.slope !== undefined ? ", trend " + (r.slope > 0 ? "+" : "") + r.slope.toFixed(2) + " K/h" : "")));
 	if (r.next) card.append(el("p", "sub", "next: " + r.next.time + " → " + r.next.t + " °C"
 		+ (r.preheat ? ", starts " + r.preheat + " min early" : "")));
 	card.append(...timeline(r));

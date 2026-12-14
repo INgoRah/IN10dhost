@@ -2959,7 +2959,7 @@ TEST_F(PluginsTest, HeatingScript)
 	EXPECT_FALSE(on(2));
 	sen->temp = 21.0f;
 	plugins.action(ACT_PERIODIC_SECOND);
-	sen->temp = 20.85f;
+	sen->temp = 20.78f;
 	plugins.action(ACT_PERIODIC_SECOND);
 	EXPECT_FALSE(on(2));
 	sen->temp = 20.25f;
@@ -2971,6 +2971,41 @@ TEST_F(PluginsTest, HeatingScript)
 	EXPECT_NE(ev.find("heating room=living phase=off minutes=0 temp=20.75 rise=1.75 reached=- outside=2.0"),
 		std::string::npos) << ev;
 	EXPECT_NE(ev.find("heating room=living overshoot=0.25 peak=21.00 after=0 outside=2.0"), std::string::npos) << ev;
+
+	// pwm: a part of each cycle by the expected temperature; no trend
+	// yet, so the temperature now: 0.5 K below, half of the cycle
+	json pw = { { "control", "pwm" }, { "pwm_cycle", 20 }, { "pwm_min", 4 } };
+	sen->temp = 20.5f;
+	load("on", xmas, pw, 2.0);
+	EXPECT_TRUE(on(2));
+	json hp = json::parse(read_file("heating/state"))["rooms"][0];
+	EXPECT_EQ(hp["control"], "pwm");
+	EXPECT_EQ(hp["duty"], 0.5);
+	EXPECT_EQ(hp["cycle_on"], 10);
+	EXPECT_NE(read_file("status/heating").find("pwm 10 min of the cycle"), std::string::npos)
+		<< read_file("status/heating");
+	// a new target starts a new cycle at once: 1.5 K below, all of it
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "30 1", 4), 4);
+	plugins.action(ACT_PERIODIC_SECOND);
+	hp = json::parse(read_file("heating/state"))["rooms"][0];
+	EXPECT_EQ(hp["duty"], 1.0);
+	EXPECT_EQ(hp["cycle_on"], 20);
+	EXPECT_TRUE(on(2));
+	// 0.05 K below: 1 min, less than half of pwm_min - none
+	sen->temp = 20.95f;
+	load("on", xmas, pw, 2.0);
+	EXPECT_FALSE(on(2));
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["cycle_on"], 0);
+	// a window ends the cycle at once
+	sen->temp = 20.0f;
+	load("on", xmas, pw, 2.0);
+	EXPECT_TRUE(on(2));
+	sen->win_open = true;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	sen->win_open = false;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
 
 	// on too long: off for the pause
 	sen->temp = 15.0f;

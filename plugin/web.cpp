@@ -1505,7 +1505,7 @@ public:
 		for (const auto& k : path)
 			key += "/" + k;
 		logger->info(std::format("web: setting {}", key));
-		setting_writes.push_back({ plugin, std::move(path), std::move(value) });
+		setting_writes.push_back({ std::move(plugin), std::move(path), std::move(value) });
 		return json_reply(json{ { "ok", true } });
 	}
 

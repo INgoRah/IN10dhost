@@ -1316,6 +1316,7 @@ TEST_F(FsTest, PluginScriptDefaults) {
 			name: { default: "x", type: "string" },
 			code: { default: "", type: "string" },
 			grp: { a: { default: true } },
+			map: { default: {}, type: "json" },
 		};
 		ow.file_add("js/level", 8);
 		function onRead(p) { return String(ow.config("level", -1)); }
@@ -1345,6 +1346,18 @@ TEST_F(FsTest, PluginScriptDefaults) {
 	EXPECT_EQ(o, (json{ { "name", "set" }, { "level", 5 }, { "code", "0123" }, { "grp", { { "a", false } } } }));
 	// one it does not have is still refused
 	EXPECT_EQ(wr("/settings/plugins/jsengine/opt_test/options/nothing", "1"), -ENOENT);
+
+	// a JSON setting with an object for a value is a file, not a directory
+	const char* map = "/settings/plugins/jsengine/opt_test/options/map";
+	ASSERT_EQ(fs_ops.getattr(map, &st, nullptr), 0);
+	EXPECT_TRUE(S_ISREG(st.st_mode));
+	EXPECT_EQ(rd(map), "{}\n");
+	EXPECT_EQ(wr(map, "{\"TV\": 2}\n"), 10);
+	EXPECT_EQ(rd(map), "{\"TV\":2}\n");
+	ASSERT_EQ(fs_ops.getattr(map, &st, nullptr), 0);
+	EXPECT_TRUE(S_ISREG(st.st_mode));
+	EXPECT_EQ(wr(map, "{\"TV\": 3}"), 9);
+	EXPECT_EQ(plugins.options_of("jsengine")["opt_test"]["options"]["map"], (json{ { "TV", 3 } }));
 
 	// the settings page's view: the schema and what is set
 	json all = plugins.settings_all();

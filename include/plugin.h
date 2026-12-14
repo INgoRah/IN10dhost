@@ -227,7 +227,7 @@ public:
 			}
 			node = &(*node)[path[i]];
 		}
-		if (node->is_object())
+		if (node->is_object() && schema_at(options_schema(), path) == nullptr)
 			return -EISDIR;
 		*node = value;
 		config_set(cfg);

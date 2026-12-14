@@ -54,6 +54,16 @@
  *                someone walking through), the pin needs a role (it is
  *                read from ow.pins(), no bus access); or another
  *                sensor's detection, its ROM as a string
+ *   control*     "hysteresis" (default): on below target - hysteresis, off at
+ *                target + it; "pwm": for an underfloor heating, which
+ *                gives its heat hours later - each pwm_cycle minutes (60)
+ *                the room heats a part of it: (target - early_off - the
+ *                temperature expected in lag minutes) * gain, the
+ *                expected one the temperature now plus its trend of the
+ *                last trend minutes (60) over lag (90); gain 1: 1 K below
+ *                heats the whole cycle, 0.25 K a quarter. Less than half
+ *                of pwm_min (10) minutes is none, less than it pwm_min.
+ *                A new target starts a new cycle at once
  *   early_off*   K, 0: heats to that much below the target only (the
  *                band of hysteresis moves down) - an underfloor heating
  *                gives off heat for a long time after it stops
@@ -97,7 +107,7 @@
  *   "heating room=... phase=off minutes=95 temp=20.90 rise=0.80
  *    reached=80 outside=2.9" (reached: minutes until the target, - not)
  *   "heating room=... overshoot=0.40 peak=21.30 after=45 outside=2.8"
- *    when the room cools again after the peak, at most 4 h after off
+ *    when the room is 0.2 K below its peak again, at most 8 h after off
  */
 
 /* the options, with their defaults, for the settings page and the
@@ -121,6 +131,13 @@ var OPTIONS = {
 		min: { default: 60, type: "number", min: 0, unit: "min", doc: "preheat at least" },
 		max: { default: 180, type: "number", min: 0, unit: "min", doc: "preheat at most" },
 	},
+	control: { default: "hysteresis", type: "string", enum: [ "hysteresis", "pwm" ],
+		doc: "hysteresis: on/off around the target; pwm: a part of each cycle by the expected temperature (underfloor)" },
+	pwm_cycle: { default: 60, type: "number", min: 10, unit: "min", doc: "pwm: the cycle" },
+	gain: { default: 1, type: "number", min: 0.1, max: 10, unit: "1/K", doc: "pwm: share of the cycle per K below" },
+	pwm_min: { default: 10, type: "number", min: 0, unit: "min", doc: "pwm: on at least that long, less than half of it none" },
+	lag: { default: 90, type: "number", min: 0, unit: "min", doc: "pwm: how far ahead the trend is taken" },
+	trend: { default: 60, type: "number", min: 10, unit: "min", doc: "pwm: the trend over that long" },
 	early_off: { default: 0, type: "number", min: 0, max: 2, unit: "K", doc: "heat to that much below the target only: the floor brings the rest" },
 	season: {
 		off: { default: 15, type: "number", unit: "°C", doc: "no heating while the next 24 h average above it" },
@@ -533,7 +550,8 @@ function state_of(room)
 	if (!st[room])
 		st[room] = { on: false, since: 0, pause_until: 0, boost_until: 0, boost_k: 0,
 			target: null, why: "", temp: null, hum: null, window: false, windows: [], sub: {},
-			on_ms: 0, preheat: null, phase: null, after: null };
+			on_ms: 0, preheat: null, phase: null, after: null,
+			hist: [], cyc_start: 0, cyc_target: null, cyc_on: 0, duty: null, pred: null, slope: null };
 	return st[room];
 }
 
@@ -586,6 +604,65 @@ function fmt(v)
 	return v === null || v === undefined ? "-" : Number(v).toFixed(2);
 }
 
+/* the readings of the room, one a minute, for its trend */
+function remember(room, s, ms, temp)
+{
+	if (temp === null)
+		return;
+	if (!s.hist.length || ms - s.hist[s.hist.length - 1][0] >= MIN_MS)
+		s.hist.push([ ms, temp ]);
+	const keep = (num(ropt(room, "trend", 60), 60) + 5) * MIN_MS;
+	while (s.hist.length && ms - s.hist[0][0] > keep)
+		s.hist.shift();
+}
+
+/* K per hour over the last mins minutes, least squares; null without
+   half of that time of readings */
+function slope_of(s, ms, mins)
+{
+	const pts = s.hist.filter(x => ms - x[0] <= mins * MIN_MS);
+	if (pts.length < 3 || pts[pts.length - 1][0] - pts[0][0] < mins * MIN_MS / 2)
+		return null;
+	const n = pts.length;
+	const mx = pts.reduce((a, x) => a + x[0], 0) / n, my = pts.reduce((a, x) => a + x[1], 0) / n;
+	let sxy = 0, sxx = 0;
+	for (const x of pts) {
+		sxy += (x[0] - mx) * (x[1] - my);
+		sxx += (x[0] - mx) * (x[0] - mx);
+	}
+	return sxx > 0 ? sxy / sxx * 60 * MIN_MS : null;
+}
+
+/* pwm: on for a part of each cycle, worked out at its start */
+function pwm(room, s, ms, temp, tg)
+{
+	const cyc = Math.max(10, num(ropt(room, "pwm_cycle", 60), 60)) * MIN_MS;
+	if (!(s.cyc_start === 0 || ms - s.cyc_start >= cyc || ms < s.cyc_start || tg.t !== s.cyc_target))
+		return ms - s.cyc_start < s.cyc_on;
+	const e = tg.why == "summer" || tg.why == "frost" ? 0 : num(ropt(room, "early_off", 0), 0);
+	const lag = num(ropt(room, "lag", 90), 90);
+	const sl = slope_of(s, ms, num(ropt(room, "trend", 60), 60));
+	// the trend counts at most 1 K either way
+	const pred = temp + (sl === null ? 0 : Math.max(-1, Math.min(1, sl * lag / 60)));
+	const duty = Math.max(0, Math.min(1, (tg.t - e - pred) * num(ropt(room, "gain", 1), 1)));
+	const pmin = num(ropt(room, "pwm_min", 10), 10) * MIN_MS;
+	let on = duty * cyc;
+	if (on < pmin / 2)
+		on = 0;
+	else if (on < pmin)
+		on = pmin;
+	s.cyc_start = ms;
+	s.cyc_target = tg.t;
+	s.cyc_on = on;
+	s.duty = duty;
+	s.pred = pred;
+	s.slope = sl;
+	ow.event("heating room=" + room + " cycle on_min=" + Math.round(on / MIN_MS) + " duty=" + duty.toFixed(2)
+		+ " temp=" + fmt(temp) + " pred=" + fmt(pred) + " slope=" + (sl === null ? "-" : sl.toFixed(2))
+		+ " target=" + fmt(tg.t) + (mode() == "shadow" ? " shadow=1" : ""));
+	return on > 0;
+}
+
 function check(room, ms, temps, pins)
 {
 	const s = state_of(room);
@@ -603,6 +680,7 @@ function check(room, ms, temps, pins)
 	s.target = tg.t;
 	s.why = tg.why;
 	s.temp = temp;
+	remember(room, s, ms, temp);
 	s.hum = sen && !sen.stale && sen.hum !== null && sen.hum !== undefined ? sen.hum : null;
 	const win = opt("window", true) !== false ? windows_open(room, ms, sen, temps, pins) : [];
 	if ((win.length > 0) != s.window)
@@ -612,7 +690,8 @@ function check(room, ms, temps, pins)
 	s.window = win.length > 0;
 	s.windows = win;
 
-	let want = s.on, why = tg.why, force = false;
+	let want = s.on, why = tg.why, force = false, timed = false;
+	const use_pwm = ropt(room, "control", "hysteresis") == "pwm";
 	if (mode() == "off") {
 		want = false; why = "mode"; force = true;
 	} else if (temp === null || tg.t === null) {
@@ -624,6 +703,10 @@ function check(room, ms, temps, pins)
 	} else if (s.on && ms - s.since >= max_on) {
 		want = false; why = "max_on"; force = true;
 		s.pause_until = ms + pause;
+	} else if (use_pwm) {
+		// its own timing: the cycle, pwm_min
+		want = pwm(room, s, ms, temp, tg);
+		timed = true;
 	} else {
 		// early_off: the band below the target, the floor brings the rest
 		const e = tg.why == "summer" || tg.why == "frost" ? 0 : num(ropt(room, "early_off", 0), 0);
@@ -632,7 +715,10 @@ function check(room, ms, temps, pins)
 		else if (temp >= tg.t - e + hyst)
 			want = false;
 	}
-	if (want != s.on && (force || ms - s.since >= min_sw || s.since == 0)) {
+	// a forced off ends the cycle: decided anew when it is over
+	if (force && use_pwm)
+		s.cyc_start = 0;
+	if (want != s.on && (force || timed || ms - s.since >= min_sw || s.since == 0)) {
 		s.on = want;
 		s.since = ms;
 		ow.event("heating room=" + room + " on=" + (want ? 1 : 0) + " temp=" + fmt(temp)
@@ -682,7 +768,8 @@ function track(room, s, ms, pins)
 			a.peak = s.temp;
 			a.peak_at = ms;
 		}
-		if (s.temp < a.peak - 0.1 || ms - a.off >= 4 * 60 * MIN_MS) {
+		// a step or two of the sensor (0.0625 K) is no turn yet
+		if (s.temp < a.peak - 0.2 || ms - a.off >= 8 * 60 * MIN_MS) {
 			s.after = null;
 			ow.event("heating room=" + room + " overshoot=" + fmt(a.peak - a.t) + " peak=" + fmt(a.peak)
 				+ " after=" + Math.round((a.peak_at - a.off) / MIN_MS) + tail);
@@ -706,6 +793,8 @@ function status_text(ms)
 		const p = profile_at(room, ms);
 		out += room + ": " + fmt(s.temp) + " -> " + fmt(s.target) + " °C, " + (s.on ? "on" : "off")
 			+ " (" + (s.state_why || s.why) + ")"
+			+ (ropt(room, "control", "hysteresis") == "pwm" && s.duty !== null ? ", pwm " + Math.round(s.cyc_on / MIN_MS)
+				+ " min of the cycle from " + clock(s.cyc_start) + ", expected " + fmt(s.pred) : "")
 			+ (s.windows.length ? ", open: " + s.windows.join(", ") : "")
 			+ (s.boost_until > ms ? ", boost " + Math.ceil((s.boost_until - ms) / MIN_MS) + " min" : "")
 			+ (p.next ? ", next " + hhmm(p.next.m) + " " + p.next.t + " °C" : "") + "\n";
@@ -756,6 +845,10 @@ function state_json(ms)
 			window: s.window, windows: s.windows, target: round(s.target, 2), why: s.state_why || s.why,
 			on: s.on, since: s.since ? clock(s.since) : null,
 			preheat: s.preheat, early_off: num(ropt(room, "early_off", 0), 0),
+			control: ropt(room, "control", "hysteresis"), duty: round(s.duty, 2), pred: round(s.pred, 2),
+			slope: round(s.slope, 2),
+			cycle_on: s.cyc_start ? Math.round(s.cyc_on / MIN_MS) : null,
+			cycle_at: s.cyc_start ? clock(s.cyc_start) : null,
 			on_today: Math.round(s.on_ms / MIN_MS),
 			boost_min: s.boost_until > ms ? Math.ceil((s.boost_until - ms) / MIN_MS) : 0,
 			boost_k: s.boost_until > ms ? s.boost_k : num(b.kelvin, 2),
