@@ -148,7 +148,7 @@ Available to scripts:
 | `ow.config_set(key, value)` | set one of the script's [options](#script-options) to any JSON value, `undefined` removes it; saved with the config when in10dfs stops |
 | `ow.http_post(url, body, opts, cb)` | the same as a POST of `body`; `opts` (or `null`): `headers` as `["Name: value", ...]`, `user` and `password` for basic or digest authentication, whichever the server asks for. Redirects are not followed |
 | `ow.probe(ip, ports, cb)` | is an IPv4 address there: an ICMP echo and a TCP connect to each of `ports` (at most 4; `null`: 62078, which an iPhone answers asleep too), in the background; a reply or a refused connection counts. `cb(1, "icmp"\|"tcp")` or `cb(0, "")` within 1.5 s. Needs no libcurl; ICMP needs root or `net.ipv4.ping_group_range` |
-| `ow.http_get(url, cb)` | fetch an `http://` or `https://` URL in the background; `cb(status, body)` gets the HTTP status and the answer (at most 512 KB), or `0` and the error text when it failed (15 s timeout). The callback comes with one of the next events, within about a second of the answer, under the usual 200 ms limit. `true` when queued, `false` with 8 requests pending already or without libcurl at build time. A reload of the script drops its pending callbacks |
+| `ow.http_get(url, cb)` | fetch an `http://` or `https://` URL in the background; `cb(status, body)` gets the HTTP status and the answer (at most 512 KB), or `0` and the error text when it failed (15 s timeout). The callback comes with one of the next events, within about a second of the answer, with 1 s to run, for parsing a large answer. `true` when queued, `false` with 8 requests pending already or without libcurl at build time. A reload of the script drops its pending callbacks |
 
 An unknown role throws a `RangeError`. For an input `on` is its sensed
 level, for an output whether it is on.
@@ -210,7 +210,7 @@ object, so values kept in global variables start over. A script with a
 syntax error is logged and stays inactive until it is fixed and saved
 again. The other scripts keep running untouched.
 
-Two limits worth knowing. A callback is interrupted after 200 ms, so a
+Two limits worth knowing. A callback is interrupted after 200 ms (an http callback after 1 s), so a
 runaway loop cannot hang the daemon. And events that arrive *while* a
 callback is running are dropped rather than nested — otherwise a script
 that sets a PIO from its `ACT_DEV_CHANGE` handler would trigger itself
@@ -319,7 +319,7 @@ forever.
   tab, see [Heating tab](#heating-tab)); events
   `heating room=... on=1 temp=... target=... why=...` and `heating
   room=... target=... why=...` (why: profile, preheat, boost, away,
-  vacation, frost, window, max_on, sensor, mode, summer).
+  vacation, frost, window, max_on, sensor, mode, summer, solar).
 
   With weather.js (`weather/hourly`), the forecast steers it as well -
   for an underfloor heating that reacts in hours, not minutes:
@@ -330,7 +330,17 @@ forever.
   "max": 180}` starts a warmer zone `base + per_k * (ref - the coldest
   hour until then)` minutes early instead of `preheat`; `early_off`
   (K) heats only to that much below the target, the floor brings the
-  rest. Without a forecast it keeps the fixed rules.
+  rest; `solar` `{"less": 0.5, "full": 300, "hours": 4}` (per room, for
+  one the sun warms) lowers the target by up to `less` K while the mean
+  sun of the next `hours` hours is high, all of it from `full` W/m² on,
+  in steps of 0.1 K (why `solar`; not during a boost). Without a
+  forecast it keeps the fixed rules.
+
+  A deploy (the script reloads) or a restart keeps today's minutes on,
+  a running boost and the trend's readings: heating.js writes them
+  each minute to its option `_state`, saved with the config. Options
+  starting with `_` are a script's own state; the Settings tab does not
+  show them.
 
   Learning data, from a room's first relay as it really is (in shadow
   mode too, when another control drives it): `heating room=...
@@ -884,7 +894,10 @@ A setting is an object with `default` (or `type`): `type` is
 `number`, `string`, `bool` or `json` (lists, objects; from the default
 when left out), and optionally `doc`, `unit`, `min`, `max`, `enum`
 (the values it takes), `secret: true` (masked on the page) and
-`web: false` (not changed from the page). Any other object is a group.
+`web: false` (not changed from the page). A `json` setting is one
+file below `settings/` with its JSON; with `tree: true` an object of
+it is a directory of its keys instead, e.g. heating.js's `rooms`
+(`rooms/wohnzimmer/solar`). Any other object is a group.
 `ow.config()` still returns only what is set: keep the defaults of
 `OPTIONS` and of the `ow.config()` calls the same.
 

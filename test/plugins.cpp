@@ -2790,8 +2790,9 @@ TEST_F(PluginsTest, HeatingScript)
 					return "";
 				var h0 = Math.floor((Date.now() + ow.config("shift") * 60000) / 3600000) * 3600;
 				var a = [];
+				var sun = ow.config("sun") || 0;
 				for (var i = 0; i < 48; i++)
-					a.push([ h0 + i * 3600, t, 0 ]);
+					a.push([ h0 + i * 3600, t, sun ]);
 				return JSON.stringify({ fetched: h0, hours: a });
 			}
 			return home + "\n";
@@ -2806,14 +2807,14 @@ TEST_F(PluginsTest, HeatingScript)
 		{ "weekend", { { "00:00", 21 } } },
 		{ "min_switch", 0 } };
 	auto load = [&](const std::string& mode, long shift, json extra = json::object(),
-			json outside = nullptr) {
+			json outside = nullptr, double sun = 0) {
 		plugins.cleanup();
 		json o = { { "mode", mode }, { "holiday_state", "BW" }, { "time_shift_min", shift },
 			{ "presence_day", "00:00-23:59" }, { "away_after", 0 },
 			{ "rooms", { { "living", room } } } };
 		o.update(extra);
 		plugins.load(json{ { "jsengine", { { "scripts", json::array({
-			{ { "path", fb }, { "options", { { "shift", shift }, { "outside", outside } } } },
+			{ { "path", fb }, { "options", { { "shift", shift }, { "outside", outside }, { "sun", sun } } } },
 			{ { "path", script }, { "options", o } } }) } } } });
 		plugins.action(ACT_PERIODIC_SECOND);
 	};
@@ -2933,6 +2934,36 @@ TEST_F(PluginsTest, HeatingScript)
 	EXPECT_EQ(ho["now"], 2.0) << ho.dump();
 	EXPECT_EQ(ho["summer"], false);
 
+	// the sun to come: 120 of 300 W/m², 0.2 of 0.5 K less; all of it
+	// from 300 on; none without the option, and not for a boost
+	json solar = { { "solar", { { "less", 0.5 }, { "full", 300 }, { "hours", 4 } } } };
+	load("on", xmas, solar, 2.0, 120);
+	EXPECT_EQ(read_file("heating/living/target"), "20.80\n");
+	EXPECT_NE(read_file("status/heating").find("(solar)"), std::string::npos) << read_file("status/heating");
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["solar"], 0.2);
+	load("on", xmas, solar, 2.0, 600);
+	EXPECT_EQ(read_file("heating/living/target"), "20.50\n");
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "30 1", 4), 4);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "22.00\n");
+	load("on", xmas, json::object(), 2.0, 600);
+	EXPECT_EQ(read_file("heating/living/target"), "21.00\n");
+
+	// kept over a reload (a deploy) or a restart in _state: today's
+	// minutes on and a boost; the minutes of another day not
+	json kept = { { "on_ms", 1800000 }, { "boost_until", 4102444800000.0 }, { "boost_k", 1 },
+		{ "hist", json::array({ json::array({ 1, 20.5 }) }) } };
+	load("on", xmas, json{ { "_state", { { "day", "2026-12-25" }, { "rooms", { { "living", kept } } } } } }, 2.0);
+	EXPECT_EQ(read_file("heating/living/target"), "22.00\n");
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["on_today"], 30);
+	json saved = plugins.options_of("jsengine")["heating"]["options"]["_state"];
+	EXPECT_EQ(saved["day"], "2026-12-25") << saved.dump();
+	EXPECT_GE(saved["rooms"]["living"]["on_ms"].get<double>(), 1800000.0) << saved.dump();
+	EXPECT_EQ(saved["rooms"]["living"]["boost_k"], 1) << saved.dump();
+	load("on", xmas, json{ { "_state", { { "day", "2026-12-24" }, { "rooms", { { "living", kept } } } } } }, 2.0);
+	EXPECT_EQ(read_file("heating/living/target"), "22.00\n");
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["on_today"], 0);
+
 	// preheat by the forecast: 60 + 5 * (10 - 0) = 110 min before 10:20
 	long monday = shift_to(2026, 12, 28, 10);
 	json po = { { "base", 60 }, { "per_k", 5 }, { "ref", 10 }, { "min", 60 }, { "max", 180 } };
@@ -2984,18 +3015,29 @@ TEST_F(PluginsTest, HeatingScript)
 	EXPECT_EQ(hp["cycle_on"], 10);
 	EXPECT_NE(read_file("status/heating").find("pwm 10 min of the cycle"), std::string::npos)
 		<< read_file("status/heating");
-	// a new target starts a new cycle at once: 1.5 K below, all of it
-	EXPECT_EQ(plugins.file_write("heating/living/boost", "30 1", 4), 4);
-	plugins.action(ACT_PERIODIC_SECOND);
-	hp = json::parse(read_file("heating/state"))["rooms"][0];
-	EXPECT_EQ(hp["duty"], 1.0);
-	EXPECT_EQ(hp["cycle_on"], 20);
-	EXPECT_TRUE(on(2));
 	// 0.05 K below: 1 min, less than half of pwm_min - none
 	sen->temp = 20.95f;
 	load("on", xmas, pw, 2.0);
 	EXPECT_FALSE(on(2));
 	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["cycle_on"], 0);
+	// a boost heats until its target, whatever the cycle says: also a
+	// small one; at the boost target off, after it a cycle anew
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "30 0.2", 6), 6);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	EXPECT_NE(read_file("status/heating").find("on (boost)"), std::string::npos)
+		<< read_file("status/heating");
+	sen->temp = 21.2f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	sen->temp = 21.5f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "0", 1), 1);
+	sen->temp = 20.0f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["cycle_on"], 20);
 	// a window ends the cycle at once
 	sen->temp = 20.0f;
 	load("on", xmas, pw, 2.0);

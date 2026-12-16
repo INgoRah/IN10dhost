@@ -410,7 +410,7 @@ function panelCard(p) {
 
 const WHY = { summer: "summer", profile: "profile", preheat: "preheating", boost: "boost", away: "nobody home",
 	vacation: "vacation", frost: "frost guard", window: "window open", max_on: "max on-time pause",
-	sensor: "no sensor value", mode: "heating off" };
+	sensor: "no sensor value", mode: "heating off", solar: "sun expected" };
 
 function setFile(path, value, btn) {
 	if (btn) btn.disabled = true;
@@ -532,6 +532,7 @@ function heatRoom(h, r) {
 		card.append(el("p", "sub", "cycle from " + r.cycle_at + ": " + r.cycle_on + " min on ("
 			+ Math.round((r.duty || 0) * 100) + " %), expected " + fmtTemp(r.pred)
 			+ (r.slope !== null && r.slope !== undefined ? ", trend " + (r.slope > 0 ? "+" : "") + r.slope.toFixed(2) + " K/h" : "")));
+	if (r.solar > 0) card.append(el("p", "sub", "☀ sun expected: " + r.solar.toFixed(1) + " K less"));
 	if (r.next) card.append(el("p", "sub", "next: " + r.next.time + " → " + r.next.t + " °C"
 		+ (r.preheat ? ", starts " + r.preheat + " min early" : "")));
 	card.append(...timeline(r));
@@ -715,6 +716,8 @@ function show(v, type) {
 function walk(schema, opts, path, out) {
 	const keys = new Set([...Object.keys(schema || {}), ...Object.keys(opts || {})]);
 	for (const k of keys) {
+		// a script's own state, e.g. heating.js's _state: not a setting
+		if (k.startsWith("_")) continue;
 		const sc = schema ? schema[k] : undefined;
 		const v = opts ? opts[k] : undefined;
 		if (isLeaf(sc)) out.push({ path: [...path, k], sc: sc, v: v, set: v !== undefined });

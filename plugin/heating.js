@@ -45,6 +45,8 @@
  *                follow_vacation true, the default); 4
  *   frost*       °C never below, 12 (as long as the relays work)
  *   boost*       { "kelvin": 2, "minutes": 60 }: heating/<room>/boost
+ *                heats until target + kelvin is reached, also with
+ *                control pwm: no forecast, no early_off
  *   window       true: an open window (the sensor's detection, see
  *                ds1820) switches the room off while open
  *   windows      per room, more windows and doors of it: contacts
@@ -76,6 +78,13 @@
  *                24 hours of the forecast is above off, again below on;
  *                decided at the start and at 05:00 each day. false: no
  *                season. Needs weather/hourly of weather.js
+ *   solar*       { "less": 0.5, "full": 300, "hours": 4 }: sun forecast
+ *                for a room it warms (south windows): the target is up
+ *                to less K lower while the mean sun of the next hours
+ *                (weather/hourly, W/m²) is high, all of less from full
+ *                W/m² on, in steps of 0.1 K. An underfloor heating
+ *                gives its heat hours later, when the sun warms the room
+ *                anyway. Not for boost, summer and frost; null: none
  *   cycle        minutes of a cycle of a relay with a factor, 10: while
  *                the room heats it is on factor * cycle of each
  *   time_shift_min  moves the clock of the script, for tests only
@@ -95,11 +104,14 @@
  *                           the web page; its "controls" are the files
  *                           the page may write
  *   status/heating          a line per room
+ * Kept over a reload of the script (a deploy) and a restart, in the
+ * option _state (saved with the config, hidden on the settings page):
+ * today's minutes on, a running boost, the readings of the trend.
  * Events: "heating room=wohnzimmer on=1 temp=20.69 target=21.00
  * why=profile" when a relay of the room goes on or off (shadow=1 in
  * shadow mode), "heating room=... target=21.50 why=..." when the
  * target changes. why: profile, preheat, boost, away, vacation, frost,
- * window, max_on, sensor, mode, summer.
+ * window, max_on, sensor, mode, summer, solar.
  *
  * Learning data, from the first relay of a room as it really is (also
  * in shadow mode, when another control drives it):
@@ -118,7 +130,7 @@ var OPTIONS = {
 		doc: "shadow decides and logs only, on switches, off keeps all off" },
 	holiday_state: { default: "", type: "string", doc: "German state for the public holidays, BW, BY, ...; nationwide only when empty" },
 	days_off: { default: [], type: "json", doc: "more weekend days: [\"2026-12-24\", \"2026-12-28..2026-12-31\"]" },
-	rooms: { default: {}, type: "json", web: false, doc: "the rooms: sensor, relays, workday and weekend profiles, own settings" },
+	rooms: { default: {}, type: "json", web: false, tree: true, doc: "the rooms: sensor, relays, workday and weekend profiles, own settings" },
 	hysteresis: { default: 0.2, type: "number", min: 0, max: 2, unit: "K", doc: "on below target - it, off at target + it" },
 	min_switch: { default: 5, type: "number", min: 0, unit: "min", doc: "a relay stays on or off that long at least" },
 	max_on: { default: 240, type: "number", min: 1, unit: "min", doc: "on in a row at most, then a pause" },
@@ -130,6 +142,11 @@ var OPTIONS = {
 		ref: { default: 10, type: "number", unit: "°C", doc: "the outside temperature of base" },
 		min: { default: 60, type: "number", min: 0, unit: "min", doc: "preheat at least" },
 		max: { default: 180, type: "number", min: 0, unit: "min", doc: "preheat at most" },
+	},
+	solar: {
+		less: { default: 0.5, type: "number", min: 0, max: 3, unit: "K", doc: "sun forecast: the target at most that much lower (only when set)" },
+		full: { default: 300, type: "number", min: 1, unit: "W/m²", doc: "the mean sun of all of less" },
+		hours: { default: 4, type: "number", min: 1, max: 24, unit: "h", doc: "the hours ahead the mean is of" },
 	},
 	control: { default: "hysteresis", type: "string", enum: [ "hysteresis", "pwm" ],
 		doc: "hysteresis: on/off around the target; pwm: a part of each cycle by the expected temperature (underfloor)" },
@@ -171,6 +188,7 @@ let last_status = 0;
 /* the last second the on-times were counted, and the day of them */
 let last_tick = 0;
 let tick_day = "";
+let restored = false;
 /* the mode of the last second: a new one drives the relays anew */
 let last_mode = null;
 
@@ -397,6 +415,30 @@ function hours_ahead(ms, h)
 	return f.hours.filter(x => x[0] > from && x[0] < to && typeof x[1] == "number").map(x => x[1]);
 }
 
+/* the mean sun (W/m²) of the forecast's next h hours, null without */
+function sun_ahead(ms, h)
+{
+	const f = forecast(ms);
+	if (!f)
+		return null;
+	const from = ms / 1000 - 3600, to = ms / 1000 + h * 3600;
+	return mean(f.hours.filter(x => x[0] > from && x[0] < to && typeof x[2] == "number").map(x => x[2]));
+}
+
+/* K less for the sun to come, 0 without the option or a forecast */
+function solar_of(room, ms)
+{
+	const so = ropt(room, "solar", null);
+	if (!so || typeof so != "object")
+		return 0;
+	const sun = sun_ahead(ms, num(so.hours, 4));
+	if (sun === null)
+		return 0;
+	const k = num(so.less, 0.5) * Math.max(0, Math.min(1, sun / Math.max(1, num(so.full, 300))));
+	// steps: a new target is a new pwm cycle
+	return Math.round(k * 10) / 10;
+}
+
 /* the outside temperature now, null without a forecast for it */
 function outside_now(ms)
 {
@@ -519,6 +561,11 @@ function target(room, ms, s)
 	}
 	if (summer)
 		return { t: num(ropt(room, "frost", 12), 12), why: "summer" };
+	s.solar = solar_of(room, ms);
+	if (s.solar > 0) {
+		t -= s.solar;
+		why = "solar";
+	}
 	if (vacation()) {
 		t -= num(ropt(room, "vacation_decrease", 4), 4);
 		why = "vacation";
@@ -550,9 +597,53 @@ function state_of(room)
 	if (!st[room])
 		st[room] = { on: false, since: 0, pause_until: 0, boost_until: 0, boost_k: 0,
 			target: null, why: "", temp: null, hum: null, window: false, windows: [], sub: {},
-			on_ms: 0, preheat: null, phase: null, after: null,
+			on_ms: 0, preheat: null, phase: null, after: null, solar: 0,
 			hist: [], cyc_start: 0, cyc_target: null, cyc_on: 0, duty: null, pred: null, slope: null };
 	return st[room];
+}
+
+/* The state that a reload of the script (a deploy) or a restart of
+   in10dfs would lose: today's minutes on, a boost, the readings of the
+   trend. Kept each minute in the option _state, saved with the config
+   (and on stop), so it survives both; hidden on the settings page. */
+const STATE_KEY = "_state";
+
+function save_state(ms)
+{
+	let r = {};
+	for (const room of Object.keys(st)) {
+		const s = st[room];
+		r[room] = { on_ms: Math.round(s.on_ms),
+			boost_until: s.boost_until > ms ? s.boost_until : 0, boost_k: s.boost_k,
+			hist: s.hist.map(x => [ Math.round(x[0] / 1000), Math.round(x[1] * 100) / 100 ]) };
+	}
+	ow.config_set(STATE_KEY, { day: tick_day, at: Math.round(ms / 1000), rooms: r });
+}
+
+function restore_state(ms, day)
+{
+	const v = ow.config(STATE_KEY);
+	if (!v || typeof v != "object" || !v.rooms || typeof v.rooms != "object")
+		return;
+	const names = Object.keys(rooms());
+	for (const room of Object.keys(v.rooms)) {
+		const o = v.rooms[room];
+		if (!names.includes(room) || !o || typeof o != "object")
+			continue;
+		const s = state_of(room);
+		if (v.day == day && isFinite(o.on_ms))
+			s.on_ms = Math.max(0, +o.on_ms);
+		if (isFinite(o.boost_until) && o.boost_until > ms && isFinite(o.boost_k)) {
+			s.boost_until = +o.boost_until;
+			s.boost_k = +o.boost_k;
+		}
+		if (Array.isArray(o.hist))
+			s.hist = o.hist.filter(x => Array.isArray(x) && isFinite(x[0]) && isFinite(x[1])
+				&& x[0] * 1000 <= ms).map(x => [ x[0] * 1000, +x[1] ]);
+	}
+	// today's minutes go on, not from 0
+	if (v.day == day)
+		tick_day = day;
 }
 
 /* a relay to on/off, in mode on only; remembered for the cycle */
@@ -703,6 +794,16 @@ function check(room, ms, temps, pins)
 	} else if (s.on && ms - s.since >= max_on) {
 		want = false; why = "max_on"; force = true;
 		s.pause_until = ms + pause;
+	} else if (tg.why == "boost") {
+		// asked for by hand: heats until the boost target is reached,
+		// no forecast, no early_off, no waiting for min_switch to start
+		if (temp < tg.t)
+			want = true;
+		else if (temp >= tg.t + hyst)
+			want = false;
+		timed = want;
+		// the cycle is decided anew after the boost
+		s.cyc_start = 0;
 	} else if (use_pwm) {
 		// its own timing: the cycle, pwm_min
 		want = pwm(room, s, ms, temp, tg);
@@ -793,7 +894,7 @@ function status_text(ms)
 		const p = profile_at(room, ms);
 		out += room + ": " + fmt(s.temp) + " -> " + fmt(s.target) + " °C, " + (s.on ? "on" : "off")
 			+ " (" + (s.state_why || s.why) + ")"
-			+ (ropt(room, "control", "hysteresis") == "pwm" && s.duty !== null ? ", pwm " + Math.round(s.cyc_on / MIN_MS)
+			+ (ropt(room, "control", "hysteresis") == "pwm" && s.duty !== null && s.cyc_start ? ", pwm " + Math.round(s.cyc_on / MIN_MS)
 				+ " min of the cycle from " + clock(s.cyc_start) + ", expected " + fmt(s.pred) : "")
 			+ (s.windows.length ? ", open: " + s.windows.join(", ") : "")
 			+ (s.boost_until > ms ? ", boost " + Math.ceil((s.boost_until - ms) / MIN_MS) + " min" : "")
@@ -844,7 +945,7 @@ function state_json(ms)
 		out.rooms.push({ name: room, temp: round(s.temp, 2), hum: round(s.hum, 0),
 			window: s.window, windows: s.windows, target: round(s.target, 2), why: s.state_why || s.why,
 			on: s.on, since: s.since ? clock(s.since) : null,
-			preheat: s.preheat, early_off: num(ropt(room, "early_off", 0), 0),
+			preheat: s.preheat, solar: s.solar, early_off: num(ropt(room, "early_off", 0), 0),
 			control: ropt(room, "control", "hysteresis"), duty: round(s.duty, 2), pred: round(s.pred, 2),
 			slope: round(s.slope, 2),
 			cycle_on: s.cyc_start ? Math.round(s.cyc_on / MIN_MS) : null,
@@ -970,6 +1071,10 @@ function onAction(code)
 	const minute = ms - last_status >= MIN_MS;
 	// the minutes on of today, from midnight
 	const day = ymd(new Date(ms));
+	if (!restored) {
+		restored = true;
+		restore_state(ms, day);
+	}
 	const dt = last_tick && day == tick_day ? Math.min(ms - last_tick, MIN_MS) : 0;
 	for (const room of Object.keys(rooms())) {
 		const s = state_of(room);
@@ -984,7 +1089,9 @@ function onAction(code)
 	}
 	last_tick = ms;
 	tick_day = day;
-	if (minute)
+	if (minute) {
 		last_status = ms;
+		save_state(ms);
+	}
 	return 0;
 }

@@ -149,10 +149,17 @@ static const json* option_node(const json& opts, const std::vector<string>& rest
 }
 
 /* a setting the plugin declares (see Plugin::options_schema()) is a
-   file, also one whose value is a list or an object: its JSON */
+   file, also one whose value is a list or an object: its JSON. Not
+   one declared with "tree": true - an object of it is a directory, its
+   keys files, e.g. heating.js's rooms */
 static bool schema_file(const string& pname, const std::vector<string>& rest)
 {
-	return !rest.empty() && Plugin::schema_at(plugins.schema_of(pname), rest) != nullptr;
+	if (rest.empty())
+		return false;
+	// schema_of() gives a copy: kept while its node is looked at
+	const json schema = plugins.schema_of(pname);
+	const json* sc = Plugin::schema_at(schema, rest);
+	return sc != nullptr && !sc->value("tree", false);
 }
 
 static void fs_dir_devs(fuse_fill_dir_t filler, void *buf, bool alarm = false);

@@ -1317,13 +1317,15 @@ TEST_F(FsTest, PluginScriptDefaults) {
 			code: { default: "", type: "string" },
 			grp: { a: { default: true } },
 			map: { default: {}, type: "json" },
+			rooms: { default: {}, type: "json", tree: true },
 		};
 		ow.file_add("js/level", 8);
 		function onRead(p) { return String(ow.config("level", -1)); }
 	)JS";
 	plugins.remove("jsengine");
 	plugins.load(json{ { "jsengine", { { "scripts", json::array({
-		{ { "path", a }, { "options", { { "name", "set" } } } } }) } } } });
+		{ { "path", a }, { "options", { { "name", "set" },
+			{ "rooms", { { "living", { { "sensor", "28.1" } } } } } } } } }) } } } });
 
 	// not set: there with the default, the group a directory
 	ASSERT_EQ(fs_ops.getattr("/settings/plugins/jsengine/opt_test/options/level", &st, nullptr), 0);
@@ -1343,7 +1345,8 @@ TEST_F(FsTest, PluginScriptDefaults) {
 	EXPECT_EQ(wr("/settings/plugins/jsengine/opt_test/options/code", "0123"), 4);
 	EXPECT_EQ(wr("/settings/plugins/jsengine/opt_test/options/grp/a", "false"), 5);
 	json o = plugins.options_of("jsengine")["opt_test"]["options"];
-	EXPECT_EQ(o, (json{ { "name", "set" }, { "level", 5 }, { "code", "0123" }, { "grp", { { "a", false } } } }));
+	EXPECT_EQ(o, (json{ { "name", "set" }, { "level", 5 }, { "code", "0123" }, { "grp", { { "a", false } } },
+		{ "rooms", { { "living", { { "sensor", "28.1" } } } } } }));
 	// one it does not have is still refused
 	EXPECT_EQ(wr("/settings/plugins/jsengine/opt_test/options/nothing", "1"), -ENOENT);
 
@@ -1358,6 +1361,21 @@ TEST_F(FsTest, PluginScriptDefaults) {
 	EXPECT_TRUE(S_ISREG(st.st_mode));
 	EXPECT_EQ(wr(map, "{\"TV\": 3}"), 9);
 	EXPECT_EQ(plugins.options_of("jsengine")["opt_test"]["options"]["map"], (json{ { "TV", 3 } }));
+
+	// one declared as a tree: a directory, its keys files
+	ASSERT_EQ(fs_ops.getattr("/settings/plugins/jsengine/opt_test/options/rooms", &st, nullptr), 0);
+	EXPECT_TRUE(S_ISDIR(st.st_mode));
+	ASSERT_EQ(fs_ops.getattr("/settings/plugins/jsengine/opt_test/options/rooms/living", &st, nullptr), 0);
+	EXPECT_TRUE(S_ISDIR(st.st_mode));
+	EXPECT_EQ(rd("/settings/plugins/jsengine/opt_test/options/rooms/living/sensor"), "28.1\n");
+	EXPECT_EQ(wr("/settings/plugins/jsengine/opt_test/options/rooms/living/sensor", "28.2"), 4);
+	EXPECT_EQ(plugins.options_of("jsengine")["opt_test"]["options"]["rooms"]["living"]["sensor"], "28.2");
+	// a new one in it, as echo ... > file makes it
+	const char* solar = "/settings/plugins/jsengine/opt_test/options/rooms/living/solar";
+	EXPECT_EQ(fs_ops.create(solar, 0666, nullptr), 0);
+	EXPECT_EQ(wr(solar, "{\"less\": 0.5}\n"), 14);
+	EXPECT_EQ(plugins.options_of("jsengine")["opt_test"]["options"]["rooms"]["living"]["solar"],
+		(json{ { "less", 0.5 } }));
 
 	// the settings page's view: the schema and what is set
 	json all = plugins.settings_all();

@@ -154,6 +154,9 @@
 
 /* how long one script callback may run before it is interrupted */
 #define SCRIPT_TIMEOUT_MS 200
+/* an ow.http_get()/http_post() callback: it may parse an answer of up
+   to HTTP_MAX_BODY, e.g. a FRITZ!Box host list, on a slow board */
+#define HTTP_CB_TIMEOUT_MS 1000
 /* events that came in while a script ran, delivered after it */
 #define MAX_DEFERRED 32
 /* the longest ow.sleep(), well within SCRIPT_TIMEOUT_MS */
@@ -1251,7 +1254,8 @@ private:
 				JSValue argv[2] = { JS_NewInt32(ctx, (int32_t)res.status),
 					JS_NewStringLen(ctx, res.body.data(), res.body.size()) };
 				std::string what = "http callback of " + res.what;
-				JSValue r = call_guarded(ctx, cb, JS_UNDEFINED, 2, argv, what.c_str());
+				JSValue r = call_guarded(ctx, cb, JS_UNDEFINED, 2, argv, what.c_str(),
+					HTTP_CB_TIMEOUT_MS);
 				JS_FreeValue(ctx, r);
 				JS_FreeValue(ctx, argv[0]);
 				JS_FreeValue(ctx, argv[1]);
@@ -1306,10 +1310,10 @@ private:
 
 	/* Arms the watchdog, runs fn, and reports anything it threw. */
 	JSValue call_guarded(JSContext* ctx, JSValue fn, JSValue self_obj, int argc, JSValue* argv,
-		const char* what)
+		const char* what, int timeout_ms = SCRIPT_TIMEOUT_MS)
 	{
 		deadline = std::chrono::steady_clock::now() +
-			std::chrono::milliseconds(SCRIPT_TIMEOUT_MS);
+			std::chrono::milliseconds(timeout_ms);
 		Script* sc = script_of(ctx);
 		depth++;
 		if (sc)
