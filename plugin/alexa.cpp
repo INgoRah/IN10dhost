@@ -889,6 +889,18 @@ public:
 		logger = nullptr;
 	}
 
+	json options_schema() const override
+	{
+		return json{
+			{ "device", { { "default", "" }, { "type", "string" },
+				{ "doc", "the Echo for alexa/say without one named, the first when empty" } } },
+			{ "domain", { { "default", "amazon.de" }, { "type", "string" }, { "doc", "the Amazon site of the account" } } },
+			{ "language", { { "default", "de-DE" }, { "type", "string" }, { "doc", "the language of the account" } } },
+			{ "state_file", { { "default", "/opt/lib/in10dfs/alexa.json" }, { "type", "string" }, { "web", false },
+				{ "doc", "where the login is kept" } } },
+		};
+	}
+
 	json config_get() const override
 	{
 		std::lock_guard<std::mutex> lk(mtx);

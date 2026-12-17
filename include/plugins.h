@@ -86,6 +86,14 @@ class Plugins : public IPluginFiles {
 		/* what the file system shows below settings/plugins/<name>/,
 		   see Plugin::options_get(); null json if not loaded */
 		json options_of(const string& name);
+		/* Plugin::options_schema() of one, null when it has none or is
+		   not loaded */
+		json schema_of(const string& name);
+		/* options_of() with the defaults of the schema for what is not
+		   set: every setting has a file, set or not */
+		json view_of(const string& name);
+		/* the defaults of a schema as a tree like options_get() */
+		static json schema_defaults(const json& schema);
 		/* A write to a file of that tree. text is what was written: it
 		   stays a string where the setting is one (unless it is a JSON
 		   list or object), and is read as JSON (42, true, [1,2])
@@ -121,4 +129,6 @@ class Plugins : public IPluginFiles {
 		int file_read(const string& path, char* buf, size_t size) override;
 		std::vector<string> file_list(const string& prefix) override;
 		int file_write(const string& path, const char* buf, size_t size) override;
+		json settings_all() override;
+		int setting_write(const string& plugin, const std::vector<string>& path, const string& text) override;
 };

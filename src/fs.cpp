@@ -148,6 +148,20 @@ static const json* option_node(const json& opts, const std::vector<string>& rest
 	return n;
 }
 
+/* a setting the plugin declares (see Plugin::options_schema()) is a
+   file, also one whose value is a list or an object: its JSON. Not
+   one declared with "tree": true - an object of it is a directory, its
+   keys files, e.g. heating.js's rooms */
+static bool schema_file(const string& pname, const std::vector<string>& rest)
+{
+	if (rest.empty())
+		return false;
+	// schema_of() gives a copy: kept while its node is looked at
+	const json schema = plugins.schema_of(pname);
+	const json* sc = Plugin::schema_at(schema, rest);
+	return sc != nullptr && !sc->value("tree", false);
+}
+
 static void fs_dir_devs(fuse_fill_dir_t filler, void *buf, bool alarm = false);
 
 /* path relative to the root as the plugin files have it: no leading or
@@ -388,11 +402,11 @@ static int fs_getattr(const char* path_in, struct stat* st, struct fuse_file_inf
 				st->st_size = cfg.dump().size() + 1;
 				return 0;
 			}
-			json opts = plugins.options_of(pname);
+			json opts = plugins.view_of(pname);
 			const json* n = option_node(opts, rest);
 			if (n == nullptr)
 				return -ENOENT;
-			if (n->is_object()) {
+			if (n->is_object() && !schema_file(pname, rest)) {
 				st->st_mode = S_IFDIR | 0755;
 				st->st_nlink = 2;
 			} else {
@@ -543,11 +557,11 @@ static int readdir_builtin(const char* path_in, void* buf, fuse_fill_dir_t fille
 		string pname;
 		std::vector<string> rest;
 		if (plugin_split(path, pname, rest)) {
-			json opts = plugins.options_of(pname);
+			json opts = plugins.view_of(pname);
 			if (opts.is_null())
 				return -ENOENT;
 			const json* n = option_node(opts, rest);
-			if (n == nullptr || !n->is_object())
+			if (n == nullptr || !n->is_object() || schema_file(pname, rest))
 				return -ENOTDIR;
 			if (rest.empty())
 				filler(buf, "config", nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
@@ -736,11 +750,11 @@ static int fs_read(const char* path_in, char* buf, size_t size, off_t offset,
 			if (rest.size() == 1 && rest[0] == "config") {
 				s = cfg.dump() + "\n";
 			} else {
-				json opts = plugins.options_of(pname);
+				json opts = plugins.view_of(pname);
 				const json* n = option_node(opts, rest);
 				if (n == nullptr)
 					return -ENOENT;
-				if (n->is_object())
+				if (n->is_object() && !schema_file(pname, rest))
 					return -EISDIR;
 				s = option_text(*n);
 			}

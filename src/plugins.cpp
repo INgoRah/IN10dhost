@@ -14,6 +14,7 @@
 #include "fs.h"
 #include "ow_devices.h"
 #include "plugins.h"
+#include "fs_leaf.h"
 
 namespace fs = std::filesystem;
 
@@ -273,6 +274,120 @@ json Plugins::options_of(const string& name)
 	return json();
 }
 
+json Plugins::schema_of(const string& name)
+{
+	std::lock_guard<std::recursive_mutex> lock(mtx);
+
+	for (auto plugin_ptr : plugins)
+		if (plugin_ptr->name == name) {
+			try {
+				json s = plugin_ptr->options_schema();
+				return s.is_object() ? s : json();
+			}
+			catch (...) {
+				logger.error(std::format("plugin {} schema failed", name));
+			}
+			return json();
+		}
+	return json();
+}
+
+static bool schema_leaf(const json& n)
+{
+	return n.is_object() && (n.contains("default") || n.contains("type"));
+}
+
+json Plugins::schema_defaults(const json& schema)
+{
+	json out = json::object();
+
+	if (!schema.is_object())
+		return out;
+	for (const auto& [k, v] : schema.items()) {
+		if (schema_leaf(v)) {
+			if (v.contains("default"))
+				out[k] = v["default"];
+		} else if (v.is_object()) {
+			out[k] = schema_defaults(v);
+		}
+	}
+	return out;
+}
+
+/* what is set over the defaults: objects merged, anything else as set */
+static void overlay(json& base, const json& set)
+{
+	if (!base.is_object() || !set.is_object()) {
+		base = set;
+		return;
+	}
+	for (const auto& [k, v] : set.items()) {
+		if (base.contains(k) && base[k].is_object() && v.is_object())
+			overlay(base[k], v);
+		else
+			base[k] = v;
+	}
+}
+
+json Plugins::view_of(const string& name)
+{
+	json opts = options_of(name);
+	if (opts.is_null())
+		return opts;
+	json view = schema_defaults(schema_of(name));
+	overlay(view, opts);
+	return view;
+}
+
+/* --- the settings page --- */
+
+/* the daemon's own settings, below settings/ */
+static const json& daemon_schema()
+{
+	static const json s = {
+		{ "log", { { "default", 6 }, { "type", "number" }, { "min", 0 }, { "max", 8 },
+			{ "doc", "log level: 3 errors, 4 warnings, 5 events, 6 info, 7 debug, 8 verbose" } } },
+		{ "poll", { { "default", 0 }, { "type", "number" }, { "min", 0 }, { "max", 255 },
+			{ "doc", "seconds between polls of the devices without a poll of their own, 0 none" } } },
+		{ "save_interval", { { "default", 0 }, { "type", "number" }, { "min", 0 }, { "max", 86400 },
+			{ "unit", "s" }, { "doc", "save the config every that many seconds, 0 only at the end" } } },
+	};
+	return s;
+}
+
+json Plugins::settings_all()
+{
+	json out = json::array();
+	json d = json::object();
+	for (const auto& [k, v] : daemon_schema().items()) {
+		char buf[64];
+		int n = fsLeaf.read("settings/" + k, buf, sizeof(buf) - 1, false);
+		if (n > 0) {
+			json val = json::parse(string(buf, (size_t)n), nullptr, false);
+			d[k] = val.is_discarded() ? json(string(buf, (size_t)n)) : val;
+		}
+	}
+	out.push_back({ { "name", "in10dfs" }, { "schema", daemon_schema() }, { "options", d } });
+	for (const auto& name : names()) {
+		json opts = options_of(name);
+		if (opts.is_null())
+			continue;
+		out.push_back({ { "name", name }, { "schema", schema_of(name) }, { "options", opts } });
+	}
+	return out;
+}
+
+int Plugins::setting_write(const string& plugin, const std::vector<string>& path, const string& text)
+{
+	if (plugin == "in10dfs") {
+		if (path.size() != 1 || !daemon_schema().contains(path[0]))
+			return -ENOENT;
+		int r = fsLeaf.write("settings/" + path[0], text.data(), text.size());
+		return r < 0 ? r : 0;
+	}
+	return option_set(plugin, path, text, false);
+}
+
 int Plugins::option_set(const string& name, const std::vector<string>& path,
 	const string& text, bool create)
 {
@@ -292,6 +407,13 @@ int Plugins::option_set(const string& name, const std::vector<string>& path,
 		/* a string stays one, "21941470" must not become a number */
 		const json* cur = nullptr;
 		json opts = plugin_ptr->options_get();
+		{
+			// a setting not set yet: its default tells the type
+			json s = plugin_ptr->options_schema();
+			json view = schema_defaults(s);
+			overlay(view, opts);
+			opts = std::move(view);
+		}
 		cur = &opts;
 		for (const auto& k : path) {
 			if (!cur->is_object() || !cur->contains(k)) {

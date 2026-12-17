@@ -1529,10 +1529,13 @@ TEST_F(PluginsTest, WeatherScript)
 	std::filesystem::create_directories(root);
 	// an Open-Meteo answer, by day now
 	long now = (long)std::time(nullptr);
+	long h0 = now - now % 3600;
 	std::ofstream(root / "forecast") << std::format(R"({{"current":{{"temperature_2m":5.9,"cloud_cover":100}},
 		"daily":{{"temperature_2m_min":[-1.8],"temperature_2m_max":[7.0],"precipitation_sum":[0.1],
 		"precipitation_probability_max":[8],"sunshine_duration":[7200],"daylight_duration":[28800],
-		"sunrise":[{}],"sunset":[{}]}}}})", now - 3600, now + 3600);
+		"sunrise":[{}],"sunset":[{}]}},
+		"hourly":{{"time":[{},{},{}],"temperature_2m":[-1.04,2.46,3.0],"shortwave_radiation":[0,99.6,null]}}}})",
+		now - 3600, now + 3600, h0 - 3600, h0, h0 + 3600);
 	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
 		{ "root", root.string() } } } });
 
@@ -1565,6 +1568,10 @@ TEST_F(PluginsTest, WeatherScript)
 	EXPECT_EQ(file("weather/sun"), "25\n");
 	EXPECT_EQ(file("weather/clouds"), "100\n");
 	EXPECT_NE(file("status/weather").find("tmin -1.8\n"), std::string::npos);
+	// the hours from the one now is in, for heating.js
+	json hourly = json::parse(file("weather/hourly"), nullptr, false);
+	ASSERT_TRUE(hourly.is_object()) << file("weather/hourly");
+	EXPECT_EQ(hourly["hours"], json::parse(std::format("[[{},2.5,100],[{},3,null]]", h0, h0 + 3600)));
 	// and on the page, the web plugin reads it with the next events
 	plugins.action(ACT_READY);
 	auto [st, body] = http("GET", "/api/state");
@@ -2473,6 +2480,148 @@ TEST_F(PluginsTest, WebPanels)
 	plugins.cleanup();
 }
 
+// the settings page: every setting with its default, secrets masked,
+// a write checked by the schema and done on the next second
+TEST_F(PluginsTest, WebSettings)
+{
+	if (!jsengine_available() || !web_available())
+		GTEST_SKIP() << "no jsengine or web plugin";
+	write_js(R"JS(
+		var OPTIONS = {
+			level: { default: 3, type: "number", min: 0, max: 9, doc: "a level" },
+			mode: { default: "a", enum: [ "a", "b" ] },
+			token: { default: "", type: "string", secret: true },
+			fixed: { default: 1, type: "number", web: false },
+		};
+		function onAction(code) { return 0; }
+	)JS");
+	auto load = [&](const std::string& mode) {
+		plugins.cleanup();
+		plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" }, { "settings", mode } } } });
+		plugins.load(json{ { "jsengine", { { "scripts", json::array({ { { "path", js_path() },
+			{ "options", { { "token", "abc" }, { "other", "free" }, { "list", { 1, 2 } } } } } }) } } } });
+		plugins.action(ACT_INITIALIZED);
+		plugins.action(ACT_READY);
+	};
+	load("rw");
+	std::string name = std::filesystem::path(js_path()).stem().string();
+
+	auto [st, body] = http("GET", "/api/settings");
+	ASSERT_EQ(st, 200);
+	json j = json::parse(body);
+	EXPECT_EQ(j["mode"], "rw");
+	json js, web;
+	for (const auto& p : j["plugins"]) {
+		if (p["name"] == "jsengine")
+			js = p;
+		if (p["name"] == "web")
+			web = p;
+	}
+	EXPECT_EQ(j["plugins"][0]["name"], "in10dfs");
+	ASSERT_TRUE(js.is_object()) << body;
+	EXPECT_EQ(js["schema"][name]["options"]["level"]["default"], 3);
+	EXPECT_EQ(js["options"][name]["options"]["token"], "********");
+	EXPECT_EQ(web["schema"]["port"]["web"], false);
+
+	auto post = [&](const std::vector<std::string>& path, const std::string& v, const char* plugin = "jsengine") {
+		return http("POST", "/api/settings", json{ { "plugin", plugin }, { "path", path }, { "value", v } }.dump());
+	};
+	// checked by the schema, written on the next second
+	EXPECT_EQ(post({ name, "options", "level" }, "7").first, 200);
+	EXPECT_EQ(post({ name, "options", "mode" }, "b").first, 200);
+	EXPECT_EQ(post({ name, "options", "other" }, "changed").first, 200);
+	plugins.action(ACT_PERIODIC_SECOND);
+	json o = plugins.options_of("jsengine")[name]["options"];
+	EXPECT_EQ(o["level"], 7);
+	EXPECT_EQ(o["mode"], "b");
+	EXPECT_EQ(o["other"], "changed");
+	auto bad = post({ name, "options", "level" }, "12");
+	EXPECT_EQ(bad.first, 400);
+	EXPECT_NE(bad.second.find("above 9"), std::string::npos) << bad.second;
+	EXPECT_EQ(post({ name, "options", "level" }, "x").first, 400);
+	EXPECT_EQ(post({ name, "options", "mode" }, "c").first, 400);
+	// not from the page: web false, a script's path, a list, unknown
+	EXPECT_EQ(post({ name, "options", "fixed" }, "2").first, 403);
+	EXPECT_EQ(post({ name, "path" }, "/etc/x.js").first, 403);
+	EXPECT_EQ(post({ name, "options", "list" }, "[3]").first, 403);
+	EXPECT_EQ(post({ name, "options", "nothing" }, "1").first, 403);
+	EXPECT_EQ(post({ "port" }, "81", "web").first, 403);
+	EXPECT_EQ(post({ "x" }, "1", "nosuch").first, 404);
+	// the daemon's
+	EXPECT_EQ(post({ "save_interval" }, "120", "in10dfs").first, 200);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(plugins.settings_all()[0]["options"]["save_interval"], 120);
+	EXPECT_EQ(post({ "save_interval" }, "0", "in10dfs").first, 200);
+	plugins.action(ACT_PERIODIC_SECOND);
+
+	// read only, and none
+	load("ro");
+	EXPECT_EQ(http("GET", "/api/settings").first, 200);
+	EXPECT_EQ(post({ name, "options", "level" }, "1").first, 403);
+	load("off");
+	EXPECT_EQ(http("GET", "/api/settings").first, 404);
+	plugins.cleanup();
+}
+
+// heating/state on the page, and the text its controls may write
+TEST_F(PluginsTest, WebHeating)
+{
+	if (!jsengine_available() || !web_available())
+		GTEST_SKIP() << "no jsengine or web plugin";
+	write_js(R"JS(
+		var wrote = "";
+		function onRead(path) {
+			if (path == "heating/state")
+				return JSON.stringify({ mode: "shadow", rooms: [ { name: "buero", temp: 20.5 } ],
+					controls: [ "heating/buero/boost", "heating/../js/wrote", "js/wrote", 5 ] });
+			if (path == "js/wrote")
+				return wrote;
+			return "";
+		}
+		function onWrite(path, data) {
+			wrote += path + "=" + data + ";";
+			return true;
+		}
+		function onAction(code) {
+			if (code == 2) {
+				ow.file_add("heating/state", 4096);
+				ow.file_add("heating/buero/boost", 16);
+				ow.file_add("js/wrote", 256);
+			}
+			return 0;
+		}
+	)JS");
+	plugins.load(json{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" } } } });
+	plugins.load(json{ { "jsengine", { { "script", js_path() } } } });
+	plugins.action(ACT_INITIALIZED);
+	plugins.action(ACT_READY);
+
+	auto [st, body] = http("GET", "/api/state");
+	ASSERT_EQ(st, 200);
+	json h = json::parse(body)["heating"];
+	ASSERT_TRUE(h.is_object()) << body;
+	EXPECT_EQ(h["mode"], "shadow");
+	EXPECT_EQ(h["rooms"][0]["name"], "buero");
+	EXPECT_FALSE(h.contains("controls"));
+
+	// text to a control, written on the next second
+	EXPECT_EQ(http("POST", "/api/file", R"({"path": "heating/buero/boost", "value": "60 2"})").first, 200);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("js/wrote"), "heating/buero/boost=60 2;");
+
+	// not a control (outside heating/), on/off to a control, bad text
+	EXPECT_EQ(http("POST", "/api/file", R"({"path": "js/wrote", "value": "x"})").first, 403);
+	EXPECT_EQ(http("POST", "/api/file", R"({"path": "heating/../js/wrote", "value": "x"})").first, 403);
+	EXPECT_EQ(http("POST", "/api/file", R"({"path": "heating/buero/boost", "value": true})").first, 403);
+	EXPECT_EQ(http("POST", "/api/file", R"({"path": "heating/buero/boost", "value": ""})").first, 400);
+	EXPECT_EQ(http("POST", "/api/file", R"({"path": "heating/buero/boost", "value": "1\n2"})").first, 400);
+	EXPECT_EQ(http("POST", "/api/file",
+		R"({"path": "heating/buero/boost", "value": "123456789012345678901234567890123"})").first, 400);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("js/wrote"), "heating/buero/boost=60 2;");
+	plugins.cleanup();
+}
+
 // ow.file_read(): a file of another script, nested in a callback, not one
 // of its own; ow.config_set(): a setting kept in the config
 TEST_F(PluginsTest, JsEngineFileReadConfigSet)
@@ -2583,6 +2732,369 @@ TEST_F(PluginsTest, JsEngineDeferredChange)
 	int changes = std::stoi(read_file("js/b"));
 	EXPECT_GT(changes, 10);
 	EXPECT_LT(changes, 100);
+	logger.set_level(lvl);
+	plugins.cleanup();
+	std::filesystem::remove_all(dir);
+}
+
+// minutes to add to now for the local time y-m-d h:00
+static long shift_to(int y, int m, int d, int h)
+{
+	std::tm tm{};
+	tm.tm_year = y - 1900;
+	tm.tm_mon = m - 1;
+	tm.tm_mday = d;
+	tm.tm_hour = h;
+	tm.tm_isdst = -1;
+	return (long)((std::mktime(&tm) - std::time(nullptr)) / 60);
+}
+
+/* heating.js: the profile by day type (a holiday is a weekend day),
+   the relays with hysteresis and factor, window, boost, vacation,
+   away, preheat, shadow mode */
+TEST_F(PluginsTest, HeatingScript)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "built without quickjs";
+	ow.init();
+	ow.update_device(1, "29.0701F8FE6677F4");
+	ow.update_device(1, "28.0501FAFE6677A0");
+	ow.update_data();
+	ow.begin();
+	auto* dev = (ds2408*)ow.find(0x290701F8FE6677F4);
+	auto* sen = (ds1820*)ow.find(0x280501FAFE6677A0);
+	ASSERT_NE(dev, nullptr);
+	ASSERT_NE(sen, nullptr);
+	dev->cfg[CFG_PIN_ID + 2] = CFG_OUT_LOW;
+	dev->cfg[CFG_PIN_ID + 3] = CFG_OUT_LOW;
+	dev->data[PIO_OUT] = 0xff;
+	sen->temp = 19.0f;
+	sen->temp_ok = true;
+	sen->hum = 0xff;
+	auto on = [&](int pin) { return (dev->data[PIO_OUT] & (1 << pin)) == 0; };
+
+	// fritzbox/home of a stand-in script
+	std::string dir = (std::filesystem::current_path() / "js_heat").string();
+	std::filesystem::create_directories(dir);
+	std::string fb = dir + "/fb.js";
+	// and weather/hourly: 48 hours of the option "outside" °C from the
+	// hour the shifted clock is in
+	write_js(R"JS(
+		var home = "1";
+		ow.file_add("fritzbox/home", 4);
+		ow.file_add("weather/hourly", 8192);
+		function onRead(p) {
+			if (p == "weather/hourly") {
+				var t = ow.config("outside");
+				if (t === null || t === undefined)
+					return "";
+				var h0 = Math.floor((Date.now() + ow.config("shift") * 60000) / 3600000) * 3600;
+				var a = [];
+				var sun = ow.config("sun") || 0;
+				for (var i = 0; i < 48; i++)
+					a.push([ h0 + i * 3600, t, sun ]);
+				return JSON.stringify({ fetched: h0, hours: a });
+			}
+			return home + "\n";
+		}
+		function onWrite(p, d) { home = d.trim(); return true; }
+	)JS", fb);
+	std::string script = (std::filesystem::current_path() / "plugin/heating.js").string();
+	json room = { { "sensor", "28.0501FAFE6677A0" },
+		{ "relays", { { { "rom", "29.0701F8FE6677F4" }, { "pin", 2 } },
+			{ { "rom", "29.0701F8FE6677F4" }, { "pin", 3 }, { "factor", 0.5 } } } },
+		{ "workday", { { "00:00", 18 }, { "10:20", 22 } } },
+		{ "weekend", { { "00:00", 21 } } },
+		{ "min_switch", 0 } };
+	auto load = [&](const std::string& mode, long shift, json extra = json::object(),
+			json outside = nullptr, double sun = 0) {
+		plugins.cleanup();
+		json o = { { "mode", mode }, { "holiday_state", "BW" }, { "time_shift_min", shift },
+			{ "presence_day", "00:00-23:59" }, { "away_after", 0 },
+			{ "rooms", { { "living", room } } } };
+		o.update(extra);
+		plugins.load(json{ { "jsengine", { { "scripts", json::array({
+			{ { "path", fb }, { "options", { { "shift", shift }, { "outside", outside }, { "sun", sun } } } },
+			{ { "path", script }, { "options", o } } }) } } } });
+		plugins.action(ACT_PERIODIC_SECOND);
+	};
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::NONE);
+
+	// Friday 2026-12-25, a holiday: the weekend profile, 21 °C
+	long xmas = shift_to(2026, 12, 25, 10);
+	load("on", xmas);
+	EXPECT_EQ(read_file("heating/living/target"), "21.00\n");
+	EXPECT_TRUE(on(2));
+	// the relay with a factor starts with its part of the cycle
+	EXPECT_TRUE(on(3));
+	std::string stt = read_file("status/heating");
+	EXPECT_NE(stt.find("mode on, weekend"), std::string::npos) << stt;
+	EXPECT_NE(stt.find("living: 19.00 -> 21.00 °C, on (profile)"), std::string::npos) << stt;
+	// warm enough: off above target + hysteresis, not before
+	sen->temp = 21.1f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	sen->temp = 21.25f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	EXPECT_FALSE(on(3));
+
+	// a window open: off however cold
+	sen->temp = 18.0f;
+	sen->win_open = true;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	EXPECT_NE(read_file("status/heating").find("off (window)"), std::string::npos) << read_file("status/heating");
+	sen->win_open = false;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+
+	// a door contact of the room (level 1 open): open once it was for
+	// its delay, then off; closed again, on
+	dev->pins[5].role = PinRole::contact;
+	dev->data[PIO_LS] = 0x00;
+	json door = room;
+	door["windows"] = { { { "rom", "29.0701F8FE6677F4" }, { "pin", 5 }, { "delay", 0.2 } },
+		"28.FFFFFFFFFFFFFF" };
+	load("on", xmas, json{ { "rooms", { { "living", door } } } });
+	EXPECT_TRUE(on(2));
+	dev->data[PIO_LS] = 1 << 5;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	std::this_thread::sleep_for(std::chrono::milliseconds(250));
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	EXPECT_NE(read_file("status/heating").find("off (window), open: "), std::string::npos)
+		<< read_file("status/heating");
+	json hw = json::parse(read_file("heating/state"), nullptr, false);
+	EXPECT_EQ(hw["rooms"][0]["windows"].size(), 1u) << hw.dump();
+	dev->data[PIO_LS] = 0x00;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	dev->pins[5].role = PinRole::none;
+	load("on", xmas);
+
+	// boost: 2 K more for a while; 0 ends it
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "30 2", 4), 4);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "23.00\n");
+	EXPECT_EQ(read_file("heating/living/boost"), "30\n");
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "0", 1), 1);
+	EXPECT_LT(plugins.file_write("heating/living/boost", "x", 1), 0);
+
+	// vacation: 4 K less, kept in the options
+	EXPECT_EQ(plugins.file_write("heating/vacation", "1", 1), 1);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "17.00\n");
+	EXPECT_EQ(plugins.options_of("jsengine")["heating"]["options"]["vacation"], true);
+	EXPECT_EQ(plugins.file_write("heating/vacation", "0", 1), 1);
+
+	// nobody at home: 2 K less
+	EXPECT_EQ(plugins.file_write("fritzbox/home", "0", 1), 1);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "19.00\n");
+	EXPECT_EQ(plugins.file_write("fritzbox/home", "1", 1), 1);
+
+	// no reading: off
+	sen->temp_ok = false;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	sen->temp_ok = true;
+
+	// Monday 2026-12-28 10:00, a workday: 18 °C, at 10:00 the 22 °C of
+	// 10:20 already (preheat 30 min)
+	sen->temp = 19.0f;
+	load("on", shift_to(2026, 12, 28, 10));
+	EXPECT_EQ(read_file("heating/living/target"), "22.00\n");
+	EXPECT_NE(read_file("status/heating").find("on (preheat)"), std::string::npos) << read_file("status/heating");
+	load("on", shift_to(2026, 12, 28, 10), json{ { "preheat", 10 } });
+	EXPECT_EQ(read_file("heating/living/target"), "18.00\n");
+	EXPECT_FALSE(on(2));
+	// before the first time of the day: the last of the day before, a
+	// Sunday (weekend)
+	json early = room;
+	early["workday"] = { { "06:00", 20 } };
+	early["weekend"] = { { "08:00", 21 }, { "22:00", 17.5 } };
+	load("on", shift_to(2026, 12, 28, 5), json{ { "rooms", { { "living", early } } } });
+	EXPECT_EQ(read_file("heating/living/target"), "17.50\n");
+
+	// the forecast: a mild day is summer, no heating but the frost guard
+	sen->temp = 19.0f;
+	load("on", xmas, json::object(), 18.0);
+	EXPECT_EQ(read_file("heating/living/target"), "12.00\n");
+	EXPECT_FALSE(on(2));
+	EXPECT_NE(read_file("status/heating").find("outside 18.0 °C, next 24 h 18.0 to 18.0 °C, summer"),
+		std::string::npos) << read_file("status/heating");
+	load("on", xmas, json{ { "season", false } }, 18.0);
+	EXPECT_EQ(read_file("heating/living/target"), "21.00\n");
+	load("on", xmas, json::object(), 2.0);
+	EXPECT_EQ(read_file("heating/living/target"), "21.00\n");
+	json ho = json::parse(read_file("heating/state"), nullptr, false)["outside"];
+	EXPECT_EQ(ho["now"], 2.0) << ho.dump();
+	EXPECT_EQ(ho["summer"], false);
+
+	// the sun to come: 120 of 300 W/m², 0.2 of 0.5 K less; all of it
+	// from 300 on; none without the option, and not for a boost
+	json solar = { { "solar", { { "less", 0.5 }, { "full", 300 }, { "hours", 4 } } } };
+	load("on", xmas, solar, 2.0, 120);
+	EXPECT_EQ(read_file("heating/living/target"), "20.80\n");
+	EXPECT_NE(read_file("status/heating").find("(solar)"), std::string::npos) << read_file("status/heating");
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["solar"], 0.2);
+	load("on", xmas, solar, 2.0, 600);
+	EXPECT_EQ(read_file("heating/living/target"), "20.50\n");
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "30 1", 4), 4);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "22.00\n");
+	load("on", xmas, json::object(), 2.0, 600);
+	EXPECT_EQ(read_file("heating/living/target"), "21.00\n");
+
+	// kept over a reload (a deploy) or a restart in _state: today's
+	// minutes on and a boost; the minutes of another day not
+	json kept = { { "on_ms", 1800000 }, { "boost_until", 4102444800000.0 }, { "boost_k", 1 },
+		{ "hist", json::array({ json::array({ 1, 20.5 }) }) } };
+	load("on", xmas, json{ { "_state", { { "day", "2026-12-25" }, { "rooms", { { "living", kept } } } } } }, 2.0);
+	EXPECT_EQ(read_file("heating/living/target"), "22.00\n");
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["on_today"], 30);
+	json saved = plugins.options_of("jsengine")["heating"]["options"]["_state"];
+	EXPECT_EQ(saved["day"], "2026-12-25") << saved.dump();
+	EXPECT_GE(saved["rooms"]["living"]["on_ms"].get<double>(), 1800000.0) << saved.dump();
+	EXPECT_EQ(saved["rooms"]["living"]["boost_k"], 1) << saved.dump();
+	load("on", xmas, json{ { "_state", { { "day", "2026-12-24" }, { "rooms", { { "living", kept } } } } } }, 2.0);
+	EXPECT_EQ(read_file("heating/living/target"), "22.00\n");
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["on_today"], 0);
+
+	// preheat by the forecast: 60 + 5 * (10 - 0) = 110 min before 10:20
+	long monday = shift_to(2026, 12, 28, 10);
+	json po = { { "base", 60 }, { "per_k", 5 }, { "ref", 10 }, { "min", 60 }, { "max", 180 } };
+	load("on", monday, json{ { "preheat", 10 }, { "preheat_outside", po } }, 0.0);
+	EXPECT_EQ(read_file("heating/living/target"), "22.00\n");
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["preheat"], 110);
+	// no forecast: the fixed preheat
+	load("on", monday, json{ { "preheat", 10 }, { "preheat_outside", po } });
+	EXPECT_EQ(read_file("heating/living/target"), "18.00\n");
+
+	// early_off: off at 21 - 0.5 + 0.2, on again below 21 - 0.5 - 0.2;
+	// a heating phase as events, then the overshoot after it
+	LogLevel quiet = logger.get_level();
+	logger.set_level(LogLevel::EVENT);
+	testing::internal::CaptureStdout();
+	sen->temp = 19.0f;
+	load("on", xmas, json{ { "early_off", 0.5 } }, 2.0);
+	EXPECT_TRUE(on(2));
+	sen->temp = 20.65f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	sen->temp = 20.75f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	sen->temp = 21.0f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	sen->temp = 20.78f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	sen->temp = 20.25f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	std::string ev = testing::internal::GetCapturedStdout();
+	logger.set_level(quiet);
+	EXPECT_NE(ev.find("heating room=living phase=on temp=19.00 target=21.00 outside=2.0"), std::string::npos) << ev;
+	EXPECT_NE(ev.find("heating room=living phase=off minutes=0 temp=20.75 rise=1.75 reached=- outside=2.0"),
+		std::string::npos) << ev;
+	EXPECT_NE(ev.find("heating room=living overshoot=0.25 peak=21.00 after=0 outside=2.0"), std::string::npos) << ev;
+
+	// pwm: a part of each cycle by the expected temperature; no trend
+	// yet, so the temperature now: 0.5 K below, half of the cycle
+	json pw = { { "control", "pwm" }, { "pwm_cycle", 20 }, { "pwm_min", 4 } };
+	sen->temp = 20.5f;
+	load("on", xmas, pw, 2.0);
+	EXPECT_TRUE(on(2));
+	json hp = json::parse(read_file("heating/state"))["rooms"][0];
+	EXPECT_EQ(hp["control"], "pwm");
+	EXPECT_EQ(hp["duty"], 0.5);
+	EXPECT_EQ(hp["cycle_on"], 10);
+	EXPECT_NE(read_file("status/heating").find("pwm 10 min of the cycle"), std::string::npos)
+		<< read_file("status/heating");
+	// 0.05 K below: 1 min, less than half of pwm_min - none
+	sen->temp = 20.95f;
+	load("on", xmas, pw, 2.0);
+	EXPECT_FALSE(on(2));
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["cycle_on"], 0);
+	// a boost heats until its target, whatever the cycle says: also a
+	// small one; at the boost target off, after it a cycle anew
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "30 0.2", 6), 6);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	EXPECT_NE(read_file("status/heating").find("on (boost)"), std::string::npos)
+		<< read_file("status/heating");
+	sen->temp = 21.2f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	sen->temp = 21.5f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "0", 1), 1);
+	sen->temp = 20.0f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["cycle_on"], 20);
+	// a window ends the cycle at once
+	sen->temp = 20.0f;
+	load("on", xmas, pw, 2.0);
+	EXPECT_TRUE(on(2));
+	sen->win_open = true;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	sen->win_open = false;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+
+	// on too long: off for the pause
+	sen->temp = 15.0f;
+	load("on", xmas, json{ { "max_on", 0.002 }, { "pause", 1 } });
+	EXPECT_TRUE(on(2));
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	EXPECT_NE(read_file("status/heating").find("off (max_on)"), std::string::npos) << read_file("status/heating");
+
+	// shadow: decides, switches nothing
+	dev->data[PIO_OUT] = 0xff;
+	sen->temp = 15.0f;
+	load("shadow", xmas);
+	EXPECT_NE(read_file("status/heating").find("living: 15.00 -> 21.00 °C, on"), std::string::npos)
+		<< read_file("status/heating");
+	EXPECT_FALSE(on(2));
+	// the state for the web page
+	json hs = json::parse(read_file("heating/state"), nullptr, false);
+	ASSERT_TRUE(hs.is_object()) << read_file("heating/state");
+	EXPECT_EQ(hs["mode"], "shadow");
+	EXPECT_EQ(hs["day"], "weekend");
+	EXPECT_EQ(hs["home"], 1);
+	EXPECT_EQ(hs["controls"], json({ "heating/mode", "heating/vacation", "heating/living/boost" }));
+	ASSERT_EQ(hs["rooms"].size(), 1u);
+	json hr = hs["rooms"][0];
+	EXPECT_EQ(hr["name"], "living");
+	EXPECT_EQ(hr["temp"], 15.0);
+	EXPECT_EQ(hr["target"], 21.0);
+	EXPECT_EQ(hr["why"], "profile");
+	EXPECT_EQ(hr["on"], true);
+	// the last zone of Thursday 12-24, a workday
+	EXPECT_EQ(hr["start"], 22);
+	EXPECT_EQ(hr["zones"], json::array({ json::array({ "00:00", 21 }) }));
+	ASSERT_EQ(hr["relays"].size(), 2u);
+	EXPECT_EQ(hr["relays"][0]["want"], true);
+	// a pin without a role is not in ow.pins(): its state is not known
+	EXPECT_EQ(hr["relays"][0]["on"], nullptr);
+	EXPECT_EQ(hr["relays"][1]["factor"], 0.5);
+	// the mode by its file, kept in the options
+	EXPECT_EQ(read_file("heating/mode"), "shadow\n");
+	EXPECT_LT(plugins.file_write("heating/mode", "auto", 4), 0);
+	EXPECT_EQ(plugins.file_write("heating/mode", "on", 2), 2);
+	EXPECT_EQ(plugins.options_of("jsengine")["heating"]["options"]["mode"], "on");
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+
 	logger.set_level(lvl);
 	plugins.cleanup();
 	std::filesystem::remove_all(dir);

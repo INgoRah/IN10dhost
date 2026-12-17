@@ -335,6 +335,7 @@ string setup()
 	   it tells a power-up of the system from a restart of in10dfs.
 	   Handled right away, not with the first alarm or poll. */
 	int power_on = 0;
+	// coverity[sleep] - the restore holds the device lock for its 1-Wire writes
 	int resets = ow.resets_handle(&power_on);
 	if (power_on)
 		logger.info(std::format("Start after a power-up: {} devices report a power-on reset", power_on));

@@ -36,6 +36,10 @@
  *   ow.sleep(ms)             wait 0..100 ms, e.g. for a pulse; counts
  *                            towards the callback's time limit
  *   ow.temp(rom)             read a ds1820 temperature, null if not one
+ *   ow.temps()               every temperature sensor as last read, no
+ *                            bus access: [{rom, name, room, temp (null
+ *                            without a good reading), hum (null without
+ *                            one), stale, window}, ...]
  *   ow.volt(rom, channel)    read a cached ds2450 voltage
  *   ow.pins([role])          the pins with that role ("light", ...), or
  *                            with any role: [{rom, pin, name, role,
@@ -150,6 +154,9 @@
 
 /* how long one script callback may run before it is interrupted */
 #define SCRIPT_TIMEOUT_MS 200
+/* an ow.http_get()/http_post() callback: it may parse an answer of up
+   to HTTP_MAX_BODY, e.g. a FRITZ!Box host list, on a slow board */
+#define HTTP_CB_TIMEOUT_MS 1000
 /* events that came in while a script ran, delivered after it */
 #define MAX_DEFERRED 32
 /* the longest ow.sleep(), well within SCRIPT_TIMEOUT_MS */
@@ -187,6 +194,9 @@ private:
 		/* its settings, from the config; read with ow.config(), shown
 		   and edited below settings/plugins/jsengine/<name>/options */
 		json options = json::object();
+		/* what its options are, its OPTIONS (see Plugin::options_schema()),
+		   null without */
+		json schema;
 		/* the callbacks of its ow.http_get() calls by request id, freed
 		   with the context */
 		std::map<uint64_t, JSValue> http_cb;
@@ -529,6 +539,28 @@ private:
 			JS_SetPropertyUint32(ctx, arr, i++, o);
 		}
 
+		return arr;
+	}
+
+	static JSValue js_temps(JSContext* ctx, JSValueConst, int, JSValueConst*)
+	{
+		JsEngine* self = engine_of(ctx);
+		JSValue arr = JS_NewArray(ctx);
+
+		if (self == nullptr || self->devices == nullptr)
+			return arr;
+		uint32_t i = 0;
+		for (const auto& t : self->devices->temps()) {
+			JSValue o = JS_NewObject(ctx);
+			JS_SetPropertyStr(ctx, o, "rom", JS_NewString(ctx, t.rom.c_str()));
+			JS_SetPropertyStr(ctx, o, "name", JS_NewString(ctx, t.name.c_str()));
+			JS_SetPropertyStr(ctx, o, "room", JS_NewString(ctx, t.room.c_str()));
+			JS_SetPropertyStr(ctx, o, "temp", t.ok ? JS_NewFloat64(ctx, t.temp) : JS_NULL);
+			JS_SetPropertyStr(ctx, o, "hum", t.hum >= 0 ? JS_NewInt32(ctx, t.hum) : JS_NULL);
+			JS_SetPropertyStr(ctx, o, "stale", JS_NewBool(ctx, t.stale));
+			JS_SetPropertyStr(ctx, o, "window", JS_NewBool(ctx, t.window));
+			JS_SetPropertyUint32(ctx, arr, i++, o);
+		}
 		return arr;
 	}
 
@@ -1222,7 +1254,8 @@ private:
 				JSValue argv[2] = { JS_NewInt32(ctx, (int32_t)res.status),
 					JS_NewStringLen(ctx, res.body.data(), res.body.size()) };
 				std::string what = "http callback of " + res.what;
-				JSValue r = call_guarded(ctx, cb, JS_UNDEFINED, 2, argv, what.c_str());
+				JSValue r = call_guarded(ctx, cb, JS_UNDEFINED, 2, argv, what.c_str(),
+					HTTP_CB_TIMEOUT_MS);
 				JS_FreeValue(ctx, r);
 				JS_FreeValue(ctx, argv[0]);
 				JS_FreeValue(ctx, argv[1]);
@@ -1277,10 +1310,10 @@ private:
 
 	/* Arms the watchdog, runs fn, and reports anything it threw. */
 	JSValue call_guarded(JSContext* ctx, JSValue fn, JSValue self_obj, int argc, JSValue* argv,
-		const char* what)
+		const char* what, int timeout_ms = SCRIPT_TIMEOUT_MS)
 	{
 		deadline = std::chrono::steady_clock::now() +
-			std::chrono::milliseconds(SCRIPT_TIMEOUT_MS);
+			std::chrono::milliseconds(timeout_ms);
 		Script* sc = script_of(ctx);
 		depth++;
 		if (sc)
@@ -1328,6 +1361,8 @@ private:
 			JS_NewCFunction(ctx, js_volt, "volt", 2));
 		JS_SetPropertyStr(ctx, owobj, "pins",
 			JS_NewCFunction(ctx, js_pins, "pins", 1));
+		JS_SetPropertyStr(ctx, owobj, "temps",
+			JS_NewCFunction(ctx, js_temps, "temps", 0));
 		JS_SetPropertyStr(ctx, owobj, "role_switch",
 			JS_NewCFunction(ctx, js_role_switch, "role_switch", 2));
 		JS_SetPropertyStr(ctx, owobj, "dark_set",
@@ -1433,6 +1468,31 @@ private:
 		else if (logger)
 			logger->info(std::format("jsengine: loaded {}", sc.path));
 		JS_FreeValue(sc.ctx, res);
+		sc.schema = script_schema(sc);
+	}
+
+	/* the script's OPTIONS, a global of it (var, let or const), as JSON */
+	json script_schema(Script& sc)
+	{
+		static const char probe[] =
+			"typeof OPTIONS == 'object' && OPTIONS !== null ? JSON.stringify(OPTIONS) : ''";
+		deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds(SCRIPT_TIMEOUT_MS);
+		JSValue v = JS_Eval(sc.ctx, probe, sizeof(probe) - 1, "<options>", JS_EVAL_TYPE_GLOBAL);
+		json out;
+		if (JS_IsString(v)) {
+			const char* t = JS_ToCString(sc.ctx, v);
+			if (t) {
+				json j = json::parse(t, nullptr, false);
+				if (j.is_object())
+					out = std::move(j);
+				JS_FreeCString(sc.ctx, t);
+			}
+		} else if (JS_IsException(v)) {
+			JS_FreeValue(sc.ctx, JS_GetException(sc.ctx));
+		}
+		JS_FreeValue(sc.ctx, v);
+		return out;
 	}
 
 	/* A script reloaded after the start missed ACT_INITIALIZED and
@@ -1667,6 +1727,17 @@ public:
 		return j;
 	}
 
+	/* {"heating": {"options": <its OPTIONS>}, ...} */
+	json options_schema() const override
+	{
+		json j = json::object();
+
+		for (size_t i = 0; i < scripts.size(); i++)
+			if (scripts[i]->schema.is_object())
+				j[script_name(i)] = json{ { "options", scripts[i]->schema } };
+		return j;
+	}
+
 	/* [script, "options", key, ...]: takes effect at once, ow.config()
 	   reads it from here. The path is the file the config names. */
 	int option_set(const std::vector<std::string>& path, const json& value, bool create) override
@@ -1701,13 +1772,16 @@ public:
 			if (!node->is_object())
 				return -ENOENT;
 			if (!node->contains(path[i])) {
-				if (!create)
+				// not set yet: one of its OPTIONS, or a new one made
+				if (!create && schema_at(sc->schema,
+						std::vector<std::string>(path.begin() + 2, path.end())) == nullptr)
 					return -ENOENT;
-				(*node)[path[i]] = json(nullptr);
+				(*node)[path[i]] = i + 1 == path.size() ? json(nullptr) : json::object();
 			}
 			node = &(*node)[path[i]];
 		}
-		if (node->is_object())
+		if (node->is_object() && schema_at(sc->schema,
+				std::vector<std::string>(path.begin() + 2, path.end())) == nullptr)
 			return -EISDIR;
 		*node = value;
 		return 0;

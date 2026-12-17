@@ -31,12 +31,26 @@
  *   weather/rain_prob  the chance of rain today, %
  *   weather/sun        today's sunshine as a share of the daylight, %
  *   weather/clouds     the cloud cover now, %
+ *   weather/hourly     the next 48 hours as JSON, for heating.js:
+ *                      {"fetched": <unix s>, "hours": [[<unix s>, °C,
+ *                      W/m² sun], ...]}, the first one the hour now is in
  *   status/weather     all of it, and when it was fetched
  *
  * The web plugin shows it on its page, from status/weather.
  *
  * Needs jsengine built with libcurl (ow.http_get()).
  */
+
+/* the options, with their defaults, for the settings page */
+var OPTIONS = {
+	latitude: { default: 48.035, type: "number", min: -90, max: 90, doc: "the place, degrees north" },
+	longitude: { default: 11.598, type: "number", min: -180, max: 180, doc: "the place, degrees east" },
+	times: { default: [ "04:30", "07:00", "10:00", "13:00", "16:00", "19:00" ], type: "json",
+		doc: "when to fetch, local time; 04:30 always" },
+	iobroker: { default: "", type: "string", doc: "e.g. http://localhost:8087: each reading also set there" },
+	iobroker_prefix: { default: "0_userdata.0.weather", type: "string", doc: "the ioBroker states set" },
+	url: { default: "https://api.open-meteo.com/v1/forecast", type: "string", web: false, doc: "the forecast API" },
+};
 
 /* keep in sync with enum action_code in include/plugin.h */
 const ACT_INITIALIZED     = 2;
@@ -85,12 +99,33 @@ function url()
 		+ "&current=temperature_2m,cloud_cover"
 		+ "&daily=temperature_2m_min,temperature_2m_max,precipitation_sum,"
 		+ "precipitation_probability_max,sunshine_duration,daylight_duration"
-		+ "&timezone=auto&timeformat=unixtime&forecast_days=1";
+		+ "&hourly=temperature_2m,shortwave_radiation"
+		+ "&timezone=auto&timeformat=unixtime&forecast_days=3";
 }
 
 function round1(v)
 {
 	return typeof v === "number" ? Math.round(v * 10) / 10 : null;
+}
+
+/* the hours from the one now is in, HOURS of them */
+const HOURS = 48;
+function hours(j, now)
+{
+	const h = j.hourly;
+	let out = [];
+	if (!h || !Array.isArray(h.time))
+		return out;
+	const from = Math.floor(now / 1000) - 3600;
+	for (let i = 0; i < h.time.length && out.length < HOURS; i++) {
+		const t = h.time[i];
+		const temp = (h.temperature_2m || [])[i];
+		if (t <= from || typeof temp !== "number")
+			continue;
+		const rad = (h.shortwave_radiation || [])[i];
+		out.push([ t, round1(temp), typeof rad === "number" ? Math.round(rad) : null ]);
+	}
+	return out;
 }
 
 function parse(body)
@@ -108,6 +143,7 @@ function parse(body)
 		rain_prob: d.precipitation_probability_max[0],
 		sun: Math.min(100, sun),
 		clouds: c.cloud_cover,
+		hours: hours(j, Date.now()),
 	};
 }
 
@@ -234,6 +270,8 @@ function onRead(path)
 			t += "error " + error + "\n";
 		return t;
 	}
+	if (path == "weather/hourly")
+		return w === null ? "" : JSON.stringify({ fetched: Math.floor(fetched / 1000), hours: w.hours });
 	const k = path.slice("weather/".length);
 	if (w === null || w[k] === null || w[k] === undefined)
 		return "";
@@ -247,6 +285,7 @@ function onAction(code, val, data)
 		for (const k of FILES)
 			ow.file_add("weather/" + k, 16);
 		ow.file_add(STATUS_FILE, 256);
+		ow.file_add("weather/hourly", 4096);
 		return 1;
 
 	case ACT_PERIODIC_SECOND: {

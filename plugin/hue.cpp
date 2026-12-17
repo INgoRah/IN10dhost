@@ -779,6 +779,24 @@ public:
 		devices = nullptr;
 	}
 
+	json options_schema() const override
+	{
+		return json{
+			{ "port", { { "default", 80 }, { "type", "number" }, { "web", false },
+				{ "doc", "the HTTP port; an Echo only looks at 80" } } },
+			{ "ssdp_port", { { "default", 1900 }, { "type", "number" }, { "web", false },
+				{ "doc", "the discovery port (UDP)" } } },
+			{ "ip", { { "default", "" }, { "type", "string" },
+				{ "doc", "the address told the Echo, the one its search came on when empty" } } },
+			{ "roles", { { "default", { "light" } }, { "type", "json" },
+				{ "doc", "the roles of the outputs offered, [\"light\", \"socket\"]" } } },
+			{ "exclude", { { "default", json::array() }, { "type", "json" },
+				{ "doc", "pins left out, [\"29.0200FDFF6677F8/0\"]" } } },
+			{ "names", { { "default", json::object() }, { "type", "json" },
+				{ "doc", "other names for Alexa, {\"29.0501FAFE66779D/1\": \"Fernseher\"}" } } },
+		};
+	}
+
 	json config_get() const override
 	{
 		std::lock_guard<std::mutex> lk(mtx);

@@ -134,6 +134,7 @@ Available to scripts:
 | `ow.notify_photo(url[, caption])` | short for `ow.file_write("telegram/photo", url + "\n" + caption)`: the telegram plugin downloads the picture at `url` (e.g. a camera snapshot) and sends it with the optional caption; if the download fails the caption goes out as text. `false` if telegram is not loaded or set up |
 | `ow.sleep(ms)` | wait 0..100 ms, e.g. for a pulse between two calls; counts towards the 200 ms limit |
 | `ow.temp(rom)` | read a ds1820 temperature, `null` if that rom is not one |
+| `ow.temps()` | every temperature sensor as last read, without bus access: `[{rom, name, room, temp, hum, stale, window}, ...]`; `temp` `null` without a good reading, `hum` `null` for a sensor without humidity, `window` true while it sees an open window |
 | `ow.volt(rom, channel)` | read a cached ds2450 voltage |
 | `ow.pins([role])` | the pins with that role (`"light"`, ...), or with any role, as `[{rom, pin, name, role, room, output, on}, ...]` |
 | `ow.role_switch(role, on)` | switch every output with that role on (`true`/`ow.ON`) or off, true when all of them switched |
@@ -147,7 +148,7 @@ Available to scripts:
 | `ow.config_set(key, value)` | set one of the script's [options](#script-options) to any JSON value, `undefined` removes it; saved with the config when in10dfs stops |
 | `ow.http_post(url, body, opts, cb)` | the same as a POST of `body`; `opts` (or `null`): `headers` as `["Name: value", ...]`, `user` and `password` for basic or digest authentication, whichever the server asks for. Redirects are not followed |
 | `ow.probe(ip, ports, cb)` | is an IPv4 address there: an ICMP echo and a TCP connect to each of `ports` (at most 4; `null`: 62078, which an iPhone answers asleep too), in the background; a reply or a refused connection counts. `cb(1, "icmp"\|"tcp")` or `cb(0, "")` within 1.5 s. Needs no libcurl; ICMP needs root or `net.ipv4.ping_group_range` |
-| `ow.http_get(url, cb)` | fetch an `http://` or `https://` URL in the background; `cb(status, body)` gets the HTTP status and the answer (at most 512 KB), or `0` and the error text when it failed (15 s timeout). The callback comes with one of the next events, within about a second of the answer, under the usual 200 ms limit. `true` when queued, `false` with 8 requests pending already or without libcurl at build time. A reload of the script drops its pending callbacks |
+| `ow.http_get(url, cb)` | fetch an `http://` or `https://` URL in the background; `cb(status, body)` gets the HTTP status and the answer (at most 512 KB), or `0` and the error text when it failed (15 s timeout). The callback comes with one of the next events, within about a second of the answer, with 1 s to run, for parsing a large answer. `true` when queued, `false` with 8 requests pending already or without libcurl at build time. A reload of the script drops its pending callbacks |
 
 An unknown role throws a `RangeError`. For an input `on` is its sensed
 level, for an output whether it is on.
@@ -209,7 +210,7 @@ object, so values kept in global variables start over. A script with a
 syntax error is logged and stays inactive until it is fixed and saved
 again. The other scripts keep running untouched.
 
-Two limits worth knowing. A callback is interrupted after 200 ms, so a
+Two limits worth knowing. A callback is interrupted after 200 ms (an http callback after 1 s), so a
 runaway loop cannot hang the daemon. And events that arrive *while* a
 callback is running are dropped rather than nested — otherwise a script
 that sets a PIO from its `ACT_DEV_CHANGE` handler would trigger itself
@@ -227,7 +228,8 @@ forever.
 - [weather.js](weather.js): today's minimum and maximum, the
   temperature now, rain and sunshine from Open-Meteo (free, no key) in
   `weather/tmin`, `tmax`, `temp`, `rain`, `rain_prob`, `sun`, `clouds`
-  and `status/weather`. Fetched at fixed times (`times`, default
+  and `status/weather`, and the next 48 hours (temperature, sun in
+  W/m²) as JSON in `weather/hourly` for heating.js. Fetched at fixed times (`times`, default
   04:30 07:00 10:00 13:00 16:00 19:00; 04:30 always) and once at the
   start, a failed fetch again every 10 minutes; with `iobroker` set also pushed there
   through simple-api. Logs an event line per reading. Options in the
@@ -287,6 +289,67 @@ forever.
   and the web card show the next run, the last and what was skipped
   (events `presence run=...`, `presence skip=<time> reason=...`)
 
+- [heating.js](heating.js): the heating per room, offline. Each room
+  has a sensor, its relays and a profile of temperatures for workdays
+  and for weekends (public holidays of `holiday_state` and `days_off`
+  count as weekend days): `{"05:00": 21, "08:00": 20, "22:30": 18}`,
+  each from its time on, before the first one the last of the day
+  before. On below target - `hysteresis` (0.2 K), off at target +
+  it, each state kept `min_switch` minutes (5) at least, on at most
+  `max_on` minutes (240) in a row, then a `pause` (20). A warmer zone
+  starts `preheat` minutes (30) early. Less: `away_decrease` (2 K)
+  while `fritzbox/home` is 0 for `away_after` minutes (30), but only
+  within `presence_day` (08:00-22:00) - at night everybody sleeps, and
+  the morning warms up as the profile says; `vacation_decrease` (4 K)
+  while `heating/vacation` (or `presence/vacation`) is 1; never below
+  `frost` (12 °C). An open window switches the room off: the
+  sensor's detection, and the room's `windows` - contacts
+  `{"rom": "29.0B01F4FE66779B", "pin": 5, "open": 1, "delay": 60}`
+  (open at that input level for `delay` seconds, so walking through a
+  door does not count; the pin needs a role) or more sensors by ROM;
+  event `heating room=... window=1 by=<names>`. `heating/<room>/boost`: write `60` or `90 3` for that
+  many minutes and K more (`boost` option: 2 K, 60 min for a `1`),
+  `0` ends it. A relay with a `factor` (e.g. 0.8
+  for a second radiator of the room) is on that part of each `cycle`
+  (10 min) while the room heats. `mode`: `shadow` (default) decides
+  and logs but switches nothing, to run next to another control until
+  trusted; `on` switches; `off` keeps all off; `heating/mode` changes
+  it, kept in the options. Files `heating/<room>/target`,
+  `status/heating`, `heating/state` (JSON for the web page's Heating
+  tab, see [Heating tab](#heating-tab)); events
+  `heating room=... on=1 temp=... target=... why=...` and `heating
+  room=... target=... why=...` (why: profile, preheat, boost, away,
+  vacation, frost, window, max_on, sensor, mode, summer, solar).
+
+  With weather.js (`weather/hourly`), the forecast steers it as well -
+  for an underfloor heating that reacts in hours, not minutes:
+  `season` `{"off": 15, "on": 13}` stops heating (frost guard and
+  boost still work) while the mean of the next 24 hours is above
+  `off`, until it is below `on`, decided at the start and at 05:00;
+  `preheat_outside` `{"base": 60, "per_k": 5, "ref": 10, "min": 60,
+  "max": 180}` starts a warmer zone `base + per_k * (ref - the coldest
+  hour until then)` minutes early instead of `preheat`; `early_off`
+  (K) heats only to that much below the target, the floor brings the
+  rest; `solar` `{"less": 0.5, "full": 300, "hours": 4}` (per room, for
+  one the sun warms) lowers the target by up to `less` K while the mean
+  sun of the next `hours` hours is high, all of it from `full` W/m² on,
+  in steps of 0.1 K (why `solar`; not during a boost). Without a
+  forecast it keeps the fixed rules.
+
+  A deploy (the script reloads) or a restart keeps today's minutes on,
+  a running boost and the trend's readings: heating.js writes them
+  each minute to its option `_state`, saved with the config. Options
+  starting with `_` are a script's own state; the Settings tab does not
+  show them.
+
+  Learning data, from a room's first relay as it really is (in shadow
+  mode too, when another control drives it): `heating room=...
+  phase=on temp= target= outside=`, `phase=off minutes= temp= rise=
+  reached= outside=` and, when the room cools again after its peak,
+  `overshoot= peak= after= outside=`. The options are at
+  the top of the script; every one but `rooms` and `mode` can be set
+  per room as well
+
 Running scripts needs `libqjs0` installed on the target (it is in
 `trixie-backports` for Debian 13). Without quickjs at build time the
 `jsengine` plugin is simply not built and everything else still works.
@@ -314,6 +377,7 @@ The interface is:
 | `info()` | print a version banner |
 | `exit()` | before unloading |
 | `fs_read(path, buf, size)` / `fs_write(path, buf, size)` | a read or write of one of its files, see below |
+| `options_schema()` | its settings with defaults and docs, as a script's [`OPTIONS`](#declaring-the-options): files for the ones not set, the Settings tab of the web page; optional |
 
 `action()` receives an `ActionEvent`:
 
@@ -573,6 +637,49 @@ function onRead(path) {
 [fritzbox.js](fritzbox.js) shows the network with the WLAN switch, the
 people and the watched devices there.
 
+### Heating tab
+
+With [heating.js](heating.js) running, the "Heating" tab shows its
+`heating/state`, read every 5 seconds:
+
+- the mode (Off / Shadow / On, switching to On asks first: only one
+  control may drive the relays), today's day type, the presence from
+  `fritzbox/home`, the vacation switch;
+- per room the temperature and humidity, the target and why (profile,
+  preheating, boost, nobody home, window open, ...), whether it heats
+  and since when, the minutes on today (what it would have been in
+  shadow mode), each relay (in shadow mode what it would be and what
+  it is), the next zone and today's profile as a bar over the day;
+- boost buttons (+K for 30 min, 1 h, 2 h; the room's `boost` kelvin)
+  and, while one runs, the minutes left and "End boost".
+
+The profiles are set in the options, not on the page. The page writes
+text only to the files the state names in its `controls`, below
+`heating/` only.
+
+### Settings tab
+
+The "Settings" tab lists every setting: the daemon's (`log`, `poll`,
+`save_interval`), each plugin's and each script's options, with their
+defaults and docs as the plugin's `options_schema()` or the script's
+`OPTIONS` declares them (a plugin or script without one shows what is
+set). Bold is set, grey the default; a change is written when the field
+is left, as a write to its file below `settings/` would, and checked
+against the declaration first (a number in its range, one of the
+`enum`). Clearing a field writes the default.
+
+Not from the page: settings marked `web: false` (the web plugin's
+address, certificates and `auth`, the rooms of heating.js, a script's
+path, ...), lists and objects not declared, and the secrets show as
+`********` only - a new one can be typed in. `"settings": "ro"` in the
+web plugin's options shows them read only, `"off"` hides the tab. The
+page can change how the house behaves: give it an `auth`.
+
+| request | |
+|---|---|
+| `GET /api/settings` | `{"mode": "rw", "plugins": [{"name", "schema", "options"}], "errors": {"<plugin>/<path>": "..."}}`, the daemon first as `in10dfs` |
+| `POST /api/settings` | `{"plugin": "jsengine", "path": ["heating", "options", "early_off"], "value": "0.3"}`; 400 with `{"error"}` for a value the setting does not take, 403 for one the page must not change |
+
 ### Logs tab
 
 The "Logs" tab shows the newest daily report (an older one from the
@@ -648,11 +755,11 @@ The API, for anything else that wants it:
 
 | request | |
 |---|---|
-| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}, "panels": [{"id", "title", "order", "rows"}]}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js |
+| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}, "panels": [{"id", "title", "order", "rows"}], "heating": {...}}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js, `heating` is `heating/state` of heating.js (null without) |
 | `GET /api/events` | the same as server-sent events, on every change |
 | `POST /api/pin` | `{"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}`, outputs with a role only; a PWM output also `{"rom": ..., "pin": 3, "level": 40}` (0..100) |
 | `POST /api/role` | `{"role": "light", "on": false}`, every output of that role |
-| `POST /api/file` | `{"path": "fritzbox/wlan", "value": false}`, the switch of a card; 403 for a file no card names |
+| `POST /api/file` | `{"path": "fritzbox/wlan", "value": false}`, the switch of a card; `{"path": "heating/buero/boost", "value": "60 2"}`, text (32 characters at most) for a file `heating/state` names as a control; 403 for any other file |
 
 The page is [web/index.html](../web/index.html), no framework; any
 other file in `root` is served as well. With its
@@ -764,6 +871,35 @@ cat  /mnt/1wire/settings/plugins/jsengine/door_bell/options/quiet
 echo 30 > /mnt/1wire/settings/plugins/jsengine/door_bell/options/quiet
 touch    /mnt/1wire/settings/plugins/jsengine/door_bell/options/new   # then write it
 ```
+
+### Declaring the options
+
+A script tells which options it has, with their defaults, in a global
+`OPTIONS` (`var`, `let` or `const`). Then every option has its file
+below `options/`, set or not (reading one not set gives the default),
+a write to one not set sets it, and the web page's Settings tab lists
+them:
+
+```js
+var OPTIONS = {
+    quiet:   { default: 10, type: "number", min: 0, unit: "s", doc: "between two pictures" },
+    caption: { default: "Doorbell", type: "string" },
+    token:   { default: "", type: "string", secret: true },
+    boost:   { kelvin:  { default: 2, type: "number" },     // a group: a directory
+               minutes: { default: 60, type: "number" } },
+};
+```
+
+A setting is an object with `default` (or `type`): `type` is
+`number`, `string`, `bool` or `json` (lists, objects; from the default
+when left out), and optionally `doc`, `unit`, `min`, `max`, `enum`
+(the values it takes), `secret: true` (masked on the page) and
+`web: false` (not changed from the page). A `json` setting is one
+file below `settings/` with its JSON; with `tree: true` an object of
+it is a directory of its keys instead, e.g. heating.js's `rooms`
+(`rooms/wohnzimmer/solar`). Any other object is a group.
+`ow.config()` still returns only what is set: keep the defaults of
+`OPTIONS` and of the `ow.config()` calls the same.
 
 A write is live: the script's next `ow.config()` sees it, without a
 reload. `path` is read only. A script can set its own options too, with

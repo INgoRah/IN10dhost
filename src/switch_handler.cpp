@@ -669,6 +669,7 @@ bool SwitchHandler::dev_alarm(uint8_t bus, uint8_t adr[8])
 				/* status in 5 signals a dimming down */
 			}
 			if (stat & STAT_WATCHDOG) {
+				// coverity[sleep] - the restore holds the device lock for its 1-Wire writes
 				dev_watchdog(dev);
 				// the latches of a device reset by its watchdog mean
 				// nothing. After a power-on it raises no alarm for

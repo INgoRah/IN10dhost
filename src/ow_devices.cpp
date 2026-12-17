@@ -177,6 +177,7 @@ int OwDevices::resets_handle(int* power_on)
 		n++;
 		if (power_on && d->power_on())
 			(*power_on)++;
+		// coverity[sleep] - the restore holds the device lock for its 1-Wire writes
 		swHdl.dev_watchdog(d);
 	}
 	return n;

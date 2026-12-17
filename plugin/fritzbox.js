@@ -127,6 +127,27 @@
  * Needs jsengine built with libcurl (ow.http_get(), ow.http_post()).
  */
 
+/* the options, with their defaults, for the settings page and the
+   files below settings/plugins/jsengine/fritzbox/options */
+var OPTIONS = {
+	url: { default: "http://fritz.box:49000", type: "string", doc: "the box's TR-064 address" },
+	user: { default: "", type: "string", doc: "the box user, none: only what the box tells without a login" },
+	password: { default: "", type: "string", secret: true, doc: "the box user's password" },
+	interval: { default: 5, type: "number", min: 0.05, unit: "min", doc: "between two polls" },
+	devices: { default: [], type: "json", doc: "devices to watch, by IP or name: [\"192.168.178.20\", \"phone-anna\"]" },
+	users: { default: {}, type: "json", doc: "who has which devices: {\"anna\": [\"phone-anna\"]}" },
+	hold: { default: 15, type: "number", min: 0, unit: "min", doc: "a device stays present that long after it was seen" },
+	holds: { default: {}, type: "json", doc: "own holds for some devices: {\"TELEFUNKEN-TV\": 2}" },
+	probe_interval: { default: 60, type: "number", min: 0, unit: "s", doc: "between two probes of the devices, 0 none" },
+	probe_ports: { default: [ 62078 ], type: "json", doc: "the TCP ports a probe tries" },
+	wlan_on_activity: { default: true, type: "bool", doc: "a light, motion or button switches the WLAN on" },
+	wlan_off_away: { default: 30, type: "number", min: 0, unit: "min", doc: "WLAN off after nobody is home that long, 0 never" },
+	wlan_off_night: { default: 2000, type: "number", min: 0, unit: "kbit/s", doc: "WLAN off at night below this traffic, 0 never" },
+	night: { default: "23:00-06:00", type: "string", doc: "the night, for wlan_off_night" },
+	wlan_quiet: { default: 30, type: "number", min: 0, unit: "min", doc: "nothing moved that long before the WLAN goes off by itself" },
+	wlan: { default: [ 1, 2 ], type: "json", doc: "the WLANConfiguration services fritzbox/wlan switches" },
+};
+
 /* keep in sync with enum action_code in include/plugin.h */
 const ACT_INITIALIZED     = 2;
 const ACT_PERIODIC_SECOND = 4;

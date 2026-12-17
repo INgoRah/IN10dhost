@@ -10,14 +10,27 @@
  *
  *   GET  /                 the page, files from "root"
  *   GET  /api/state        rooms, outputs, inputs, temperatures and humidity,
- *                          the power meters, and the weather when weather.js
- *                          runs (status/weather)
+ *                          the power meters, the weather when weather.js
+ *                          runs (status/weather), the heating when
+ *                          heating.js runs (heating/state)
  *   GET  /api/events       the same as server-sent events, on every change
  *   POST /api/pin          {"rom": "29.0701F8FE6677F4", "pin": 2, "on": true},
  *                          a PWM output also {"rom", "pin", "level": 0..100}
  *   POST /api/role         {"role": "light", "on": false}
  *   POST /api/file         {"path": "fritzbox/wlan", "value": false}, the
- *                          switch of a panel (below), nothing else
+ *                          switch of a panel (below), nothing else;
+ *                          {"path": "heating/buero/boost", "value": "60"},
+ *                          text for a file named in the "controls" of
+ *                          heating/state, below heating/ only
+ *   GET  /api/settings     every setting of the daemon and the plugins:
+ *                          [{"name", "schema", "options"}], see
+ *                          Plugin::options_schema(); secrets masked,
+ *                          "errors" of the last writes
+ *   POST /api/settings     {"plugin": "jsengine", "path": ["heating",
+ *                          "options", "early_off"], "value": "0.3"}, as
+ *                          if written to its file below settings/; only
+ *                          with "settings": "rw" (default), never a
+ *                          setting marked "web": false
  *   GET  /api/logs         {"reports": ["2026-12-10", ...], newest first}
  *   GET  /api/logs/report[/<YYYY-MM-DD>]
  *                          a daily report as text, the newest by default
@@ -123,6 +136,12 @@ constexpr int PING_S = 25;
 // the panels of web/ files: how often they are read, the most of one
 constexpr int PANEL_S = 2;
 constexpr size_t PANEL_MAX = 16384;
+// heating/state of heating.js, read every HEAT_S seconds
+constexpr int HEAT_S = 5;
+// the settings of all, read every SETTINGS_S seconds and after a write
+constexpr int SETTINGS_S = 10;
+// the longest text a control may write
+constexpr size_t CONTROL_MAX = 32;
 constexpr size_t MAX_EVENT_CLIENTS = 16;
 // a log is cut to its last part beyond this
 constexpr size_t LOG_MAX = 4 * 1024 * 1024;
@@ -272,6 +291,8 @@ struct Config {
 	bool logs = true;
 	std::string reports = "/opt/lib/in10dfs/reports";
 	std::string journalctl = "journalctl";
+	// the Settings tab: "rw", "ro" or "off"
+	std::string settings = "rw";
 
 	bool operator==(const Config&) const = default;
 };
@@ -314,6 +335,20 @@ private:
 	json panels = json::array();
 	std::set<std::string> switches;
 	std::vector<std::pair<std::string, std::string>> writes;
+	/* heating/state of heating.js, null without, and the files the page
+	   may write text to */
+	json heating;
+	std::set<std::string> controls;
+	/* the settings of all, masked, read in action(); the writes asked
+	   for and what the last of each said, "<plugin>/<a>/<b>" -> error */
+	json settings = json::array();
+	struct SettingWrite {
+		std::string plugin;
+		std::vector<std::string> path;
+		std::string value;
+	};
+	std::vector<SettingWrite> setting_writes;
+	json setting_errors = json::object();
 
 	/* --- the state --- */
 
@@ -381,6 +416,7 @@ private:
 		std::lock_guard<std::mutex> lk(wx_mtx);
 		state["weather"] = weather;
 		state["panels"] = panels;
+		state["heating"] = heating;
 		return state;
 	}
 
@@ -399,9 +435,10 @@ private:
 		return response(code, reason, "text/plain; charset=utf-8", std::string(reason) + "\n");
 	}
 
-	static std::string json_reply(const json& j)
+	static std::string json_reply(const json& j, int code = 200)
 	{
-		return response(200, "OK", "application/json", j.dump());
+		return code == 400 ? response(400, "Bad Request", "application/json", j.dump())
+			: response(200, "OK", "application/json", j.dump());
 	}
 
 	// reads one request, false when there is none to answer
@@ -773,6 +810,12 @@ private:
 				out = error(400, "Bad Request");
 			else
 				out = req.path == "/api/pin" ? set_pin(j) : set_role(j);
+		} else if (req.method == "GET" && req.path == "/api/settings") {
+			out = c.settings == "off" ? error(404, "Not Found") : get_settings(c);
+		} else if (req.method == "POST" && req.path == "/api/settings") {
+			json j = json::parse(req.body, nullptr, false);
+			out = c.settings != "rw" ? error(403, "Forbidden")
+				: j.is_object() ? set_setting(j) : error(400, "Bad Request");
 		} else if (req.method == "POST" && req.path == "/api/file") {
 			json j = json::parse(req.body, nullptr, false);
 			out = j.is_object() ? set_file(j) : error(400, "Bad Request");
@@ -1183,6 +1226,30 @@ public:
 		devices = nullptr;
 	}
 
+	json options_schema() const override
+	{
+		auto fixed = [](json d, const char* type, const char* doc) {
+			return json{ { "default", d }, { "type", type }, { "doc", doc }, { "web", false } };
+		};
+		return json{
+			{ "port", fixed(8080, "number", "the port of the page") },
+			{ "bind", fixed("", "string", "the address to listen on, all when empty") },
+			{ "root", fixed("/usr/share/in10dfs/web", "string", "the directory of the page's files") },
+			{ "auth", { { "default", "" }, { "type", "string" }, { "secret", true }, { "web", false },
+				{ "doc", "user:password for the page, none when empty" } } },
+			{ "cert", fixed("", "string", "TLS certificate (PEM): HTTPS when set") },
+			{ "key", fixed("", "string", "TLS private key (PEM)") },
+			{ "http_port", fixed(0, "number", "with HTTPS: a plain HTTP port for the CA and a redirect, 0 none") },
+			{ "ca", fixed("", "string", "the CA certificate offered on the HTTP port") },
+			{ "logs", { { "default", true }, { "type", "bool" }, { "doc", "the Logs tab: reports and the journal" } } },
+			{ "reports", { { "default", "/opt/lib/in10dfs/reports" }, { "type", "string" },
+				{ "doc", "the directory of the daily reports" } } },
+			{ "journalctl", fixed("journalctl", "string", "the journalctl to run for the Logs tab") },
+			{ "settings", { { "default", "rw" }, { "type", "string" }, { "enum", { "rw", "ro", "off" } }, { "web", false },
+				{ "doc", "the Settings tab: rw edit, ro show only, off none" } } },
+		};
+	}
+
 	json config_get() const override
 	{
 		std::lock_guard<std::mutex> lk(mtx);
@@ -1191,7 +1258,8 @@ public:
 			{ "root", cfg.root }, { "auth", cfg.auth },
 			{ "cert", cfg.cert }, { "key", cfg.key },
 			{ "http_port", cfg.http_port }, { "ca", cfg.ca },
-			{ "logs", cfg.logs }, { "reports", cfg.reports }, { "journalctl", cfg.journalctl } };
+			{ "logs", cfg.logs }, { "reports", cfg.reports }, { "journalctl", cfg.journalctl },
+			{ "settings", cfg.settings } };
 	}
 
 	void config_set(const json& j) override
@@ -1210,7 +1278,10 @@ public:
 			get(j, "logs", c.logs);
 			get(j, "reports", c.reports);
 			get(j, "journalctl", c.journalctl);
+			get(j, "settings", c.settings);
 		}
+		if (c.settings != "rw" && c.settings != "ro" && c.settings != "off")
+			c.settings = "rw";
 		if (c.http_port < 0 || c.http_port > 65535 || c.http_port == c.port) {
 			if (c.http_port)
 				logger->error(std::format("web: http_port {} not usable, none", c.http_port));
@@ -1275,19 +1346,191 @@ public:
 	/* a panel's switch: only a file one of them has, written in action() */
 	std::string set_file(const json& j)
 	{
-		std::string path;
+		std::string path, text;
 		bool on = false;
 
-		if (!get(j, "path", path) || !get(j, "value", on))
+		if (!get(j, "path", path))
+			return error(400, "Bad Request");
+		bool is_text = get(j, "value", text);
+		if (!is_text && !get(j, "value", on))
+			return error(400, "Bad Request");
+		if (is_text && (text.empty() || text.size() > CONTROL_MAX
+				|| std::any_of(text.begin(), text.end(), [](char c) { return (unsigned char)c < ' '; })))
 			return error(400, "Bad Request");
 		std::lock_guard<std::mutex> lk(wx_mtx);
-		if (!switches.count(path))
+		if (is_text ? !controls.count(path) : !switches.count(path))
 			return error(403, "Forbidden");
 		if (writes.size() >= 16)
 			return error(503, "Service Unavailable");
-		writes.emplace_back(path, on ? "1" : "0");
-		logger->info(std::format("web: {} {}", path, on ? 1 : 0));
+		if (!is_text)
+			text = on ? "1" : "0";
+		logger->info(std::format("web: {} {}", path, text));
+		writes.emplace_back(std::move(path), std::move(text));
 		return json_reply(json{ { "ok", true } });
+	}
+
+	/* --- settings --- */
+
+	static bool secret_name(const std::string& k)
+	{
+		std::string l = k;
+		std::transform(l.begin(), l.end(), l.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
+		for (const char* w : { "token", "password", "passwd", "secret", "auth", "apikey", "api_key" })
+			if (l.find(w) != std::string::npos)
+				return true;
+		return l == "key" || l.ends_with("_key");
+	}
+
+	/* secrets of options as "********" when set, by the schema or by
+	   their name */
+	static void mask(json& opts, const json& schema)
+	{
+		if (!opts.is_object())
+			return;
+		for (auto& [k, v] : opts.items()) {
+			const json* sc = schema.is_object() && schema.contains(k) ? &schema[k] : nullptr;
+			bool leaf = sc && sc->is_object() && (sc->contains("default") || sc->contains("type"));
+			if (v.is_object() && !leaf) {
+				mask(v, sc ? *sc : json());
+				continue;
+			}
+			bool secret = leaf ? sc->value("secret", false) : secret_name(k);
+			if (secret && !(v.is_string() && v.get_ref<const std::string&>().empty()) && !v.is_null())
+				v = "********";
+		}
+	}
+
+	void read_settings()
+	{
+		json all = files->settings_all();
+		if (!all.is_array())
+			all = json::array();
+		for (auto& p : all)
+			if (p.is_object() && p.contains("options"))
+				mask(p["options"], p.value("schema", json()));
+		std::lock_guard<std::mutex> lk(wx_mtx);
+		settings = std::move(all);
+	}
+
+	std::string get_settings(const Config& c)
+	{
+		std::lock_guard<std::mutex> lk(wx_mtx);
+		return json_reply(json{ { "mode", c.settings }, { "plugins", settings },
+			{ "errors", setting_errors } });
+	}
+
+	/* a value the setting takes, by its schema; the error else */
+	static std::string check_value(const json& leaf, const std::string& v)
+	{
+		std::string type = leaf.value("type", "");
+		if (type.empty() && leaf.contains("default")) {
+			const json& d = leaf["default"];
+			type = d.is_boolean() ? "bool" : d.is_number() ? "number" : d.is_string() ? "string" : "json";
+		}
+		if (type == "number") {
+			json n = json::parse(v, nullptr, false);
+			if (!n.is_number())
+				return "not a number";
+			double x = n.get<double>();
+			if (leaf.contains("min") && leaf["min"].is_number() && x < leaf["min"].get<double>())
+				return "below " + leaf["min"].dump();
+			if (leaf.contains("max") && leaf["max"].is_number() && x > leaf["max"].get<double>())
+				return "above " + leaf["max"].dump();
+		} else if (type == "bool") {
+			if (v != "true" && v != "false")
+				return "true or false";
+		} else if (type == "json") {
+			if (json::parse(v, nullptr, false).is_discarded())
+				return "not JSON";
+		}
+		if (leaf.contains("enum") && leaf["enum"].is_array()) {
+			bool ok = false;
+			for (const auto& e : leaf["enum"])
+				ok = ok || (e.is_string() ? e.get<std::string>() == v : e.dump() == v);
+			if (!ok)
+				return "not one of " + leaf["enum"].dump();
+		}
+		return "";
+	}
+
+	std::string set_setting(const json& j)
+	{
+		std::string plugin, value;
+		auto pit = j.find("path");
+		if (!get(j, "plugin", plugin) || !get(j, "value", value) || pit == j.end()
+				|| !pit->is_array() || pit->empty() || pit->size() > 8 || value.size() > 4096)
+			return error(400, "Bad Request");
+		std::vector<std::string> path;
+		for (const auto& k : *pit) {
+			if (!k.is_string() || k.get_ref<const std::string&>().empty())
+				return error(400, "Bad Request");
+			path.push_back(k.get<std::string>());
+		}
+		// a script's options only, never its path
+		if (plugin == "jsengine" && (path.size() < 3 || path[1] != "options"))
+			return error(403, "Forbidden");
+		std::lock_guard<std::mutex> lk(wx_mtx);
+		const json* entry = nullptr;
+		for (const auto& p : settings)
+			if (p.is_object() && p.value("name", "") == plugin)
+				entry = &p;
+		if (!entry)
+			return error(404, "Not Found");
+		static const json none;
+		auto sit = entry->find("schema");
+		const json* leaf = Plugin::schema_at(sit != entry->end() ? *sit : none, path);
+		if (leaf) {
+			if (!leaf->value("web", true))
+				return error(403, "Forbidden");
+			std::string why = check_value(*leaf, value);
+			if (!why.empty())
+				return json_reply(json{ { "ok", false }, { "error", why } }, 400);
+		} else {
+			// not in the schema: one that is set and plain only
+			auto oit = entry->find("options");
+			if (oit == entry->end())
+				return error(403, "Forbidden");
+			const json* n = &*oit;
+			for (const auto& k : path) {
+				if (!n->is_object() || !n->contains(k))
+					return error(403, "Forbidden");
+				n = &(*n)[k];
+			}
+			if (!(n->is_number() || n->is_string() || n->is_boolean()) || secret_name(path.back()))
+				return error(403, "Forbidden");
+		}
+		if (setting_writes.size() >= 16)
+			return error(503, "Service Unavailable");
+		std::string key = plugin;
+		for (const auto& k : path)
+			key += "/" + k;
+		logger->info(std::format("web: setting {}", key));
+		setting_writes.push_back({ std::move(plugin), std::move(path), std::move(value) });
+		return json_reply(json{ { "ok", true } });
+	}
+
+	/* the settings asked for since: written, the errors kept */
+	bool do_setting_writes()
+	{
+		std::vector<SettingWrite> todo;
+		{
+			std::lock_guard<std::mutex> lk(wx_mtx);
+			todo.swap(setting_writes);
+		}
+		for (const auto& w : todo) {
+			int r = files->setting_write(w.plugin, w.path, w.value);
+			std::string key = w.plugin;
+			for (const auto& k : w.path)
+				key += "/" + k;
+			std::lock_guard<std::mutex> lk(wx_mtx);
+			if (r < 0) {
+				setting_errors[key] = std::strerror(-r);
+				logger->warn(std::format("web: setting {}: {}", key, std::strerror(-r)));
+			} else {
+				setting_errors.erase(key);
+			}
+		}
+		return !todo.empty();
 	}
 
 	/* one card of a web/ file, only what the page shows; null when it
@@ -1392,6 +1635,33 @@ public:
 		}
 	}
 
+	/* heating/state, and the controls it names: below heating/ only,
+	   the page must not reach any other file through it */
+	void read_heating()
+	{
+		std::vector<char> buf(PANEL_MAX);
+		int n = files->file_read("heating/state", buf.data(), buf.size());
+		json h = n > 0 ? json::parse(std::string(buf.data(), (size_t)n), nullptr, false) : json(nullptr);
+		std::set<std::string> ctl;
+		if (!h.is_object())
+			h = nullptr;
+		else {
+			auto it = h.find("controls");
+			if (it != h.end() && it->is_array())
+				for (const auto& c : *it)
+					if (c.is_string() && c.get_ref<const std::string&>().starts_with("heating/")
+						&& c.get_ref<const std::string&>().find("..") == std::string::npos)
+						ctl.insert(c.get<std::string>());
+			h.erase("controls");
+		}
+		std::lock_guard<std::mutex> lk(wx_mtx);
+		controls = std::move(ctl);
+		if (h != heating) {
+			heating = std::move(h);
+			dirty = true;
+		}
+	}
+
 	int action(const ActionEvent& ev) override
 	{
 		switch (ev.code) {
@@ -1401,14 +1671,25 @@ public:
 			// weather.js changes it a few times a day at most
 			if (wx_tick % 600 == 0)
 				read_weather();
-			if (do_writes() || wx_tick % PANEL_S == 0)
+			if (do_setting_writes() || wx_tick % SETTINGS_S == 0)
+				read_settings();
+			if (do_writes()) {
 				read_panels();
+				read_heating();
+			} else {
+				if (wx_tick % PANEL_S == 0)
+					read_panels();
+				if (wx_tick % HEAT_S == 0)
+					read_heating();
+			}
 			wx_tick++;
 			return 0;
 		case ACT_READY:
 			if (files) {
 				read_weather();
 				read_panels();
+				read_heating();
+				read_settings();
 			}
 			dirty = true;
 			return 0;
