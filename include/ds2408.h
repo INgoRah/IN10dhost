@@ -89,6 +89,13 @@ class ds2408 : public OwDev, public IDS2408 {
 		// name, role, room and level per pin, see interface/pin.h; only
 		// kept here, never written to the device
 		std::array<Pin, 8> pins;
+		// the roles of the button pins were set from their func once
+		// (auto_roles()), saved with the config: not again, so a role
+		// cleared later stays cleared
+		bool roles_auto = false;
+		void auto_roles();
+		// pins[i].room, or the device's room while it has none
+		const std::string& pin_room(int i) const { return pins[i].room.empty() ? OwDev::room : pins[i].room; }
 		// activity latches collected by alarm_read() since they were last
 		// cleared by writing to a latch.* entry; other register reads
 		// (data[PIO_LATCH]) do not change it
@@ -214,7 +221,8 @@ class ds2408 : public OwDev, public IDS2408 {
 		// switches the output pins with that role, see
 		// IDevices::role_switch(); returns how many failed
 		int role_switch(PinRole role, bool on);
-		// the room given to a pin, empty while it has none
+		// the room of a pin: its own, else the device's (not stored
+		// with the pin); empty while neither has one
 		std::string room(int pio) const;
 		// a copy of pin i with its state, for pins_get()
 		PinInfo pin_info(int i) const;

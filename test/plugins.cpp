@@ -1203,6 +1203,12 @@ TEST_F(PluginsTest, WebState)
 	std::string role = "pin.2/role", room = "pin.2/room";
 	ASSERT_EQ(dev->fs_write(role, "light", 5), 5);
 	ASSERT_EQ(dev->fs_write(room, "hall", 4), 4);
+	// a button: not on the page
+	std::string role5 = "pin.5/role", room5 = "pin.5/room";
+	uint8_t cfg5 = dev->cfg[CFG_PIN_ID + 5];
+	dev->cfg[CFG_PIN_ID + 5] = 0x10;
+	ASSERT_EQ(dev->fs_write(role5, "button", 6), 6);
+	ASSERT_EQ(dev->fs_write(room5, "hall", 4), 4);
 	sensor->room = "hall";
 	// a reading with humidity, as an owSlave sends it; set here, the
 	// bus is not set up for every order the tests run in
@@ -1233,6 +1239,13 @@ TEST_F(PluginsTest, WebState)
 			if (p["rom"] == "29.0701F8FE6677F4" && p["pin"] == 2 && p["role"] == "light")
 				light = true;
 	EXPECT_TRUE(light) << body;
+	for (const char* k : { "outputs", "inputs" })
+		for (const auto& p : hall[k])
+			EXPECT_NE(p["pin"], 5) << body;
+	// an unnamed input is named as its file, sensed.N, not PIO.N
+	EXPECT_EQ(dev->pin_info(5).name, "sensed.5");
+	ASSERT_EQ(dev->fs_write(role5, "", 0), 0);
+	dev->cfg[CFG_PIN_ID + 5] = cfg5;
 	ASSERT_EQ(hall["temps"].size(), 1u);
 	EXPECT_EQ(hall["temps"][0]["rom"], "28.0501FAFE6677A0");
 	EXPECT_EQ(hall["temps"][0]["hum"], 60);
