@@ -1203,6 +1203,12 @@ TEST_F(PluginsTest, WebState)
 	std::string role = "pin.2/role", room = "pin.2/room";
 	ASSERT_EQ(dev->fs_write(role, "light", 5), 5);
 	ASSERT_EQ(dev->fs_write(room, "hall", 4), 4);
+	// a button: not on the page
+	std::string role5 = "pin.5/role", room5 = "pin.5/room";
+	uint8_t cfg5 = dev->cfg[CFG_PIN_ID + 5];
+	dev->cfg[CFG_PIN_ID + 5] = 0x10;
+	ASSERT_EQ(dev->fs_write(role5, "button", 6), 6);
+	ASSERT_EQ(dev->fs_write(room5, "hall", 4), 4);
 	sensor->room = "hall";
 	// a reading with humidity, as an owSlave sends it; set here, the
 	// bus is not set up for every order the tests run in
@@ -1233,6 +1239,13 @@ TEST_F(PluginsTest, WebState)
 			if (p["rom"] == "29.0701F8FE6677F4" && p["pin"] == 2 && p["role"] == "light")
 				light = true;
 	EXPECT_TRUE(light) << body;
+	for (const char* k : { "outputs", "inputs" })
+		for (const auto& p : hall[k])
+			EXPECT_NE(p["pin"], 5) << body;
+	// an unnamed input is named as its file, sensed.N, not PIO.N
+	EXPECT_EQ(dev->pin_info(5).name, "sensed.5");
+	ASSERT_EQ(dev->fs_write(role5, "", 0), 0);
+	dev->cfg[CFG_PIN_ID + 5] = cfg5;
 	ASSERT_EQ(hall["temps"].size(), 1u);
 	EXPECT_EQ(hall["temps"][0]["rom"], "28.0501FAFE6677A0");
 	EXPECT_EQ(hall["temps"][0]["hum"], 60);
@@ -1669,6 +1682,8 @@ public:
 	std::atomic<bool> laptop_on{true};
 	// WLANConfiguration:1..3, 2.4 GHz, 5 GHz and the guests
 	std::atomic<bool> wlan[4] = { false, true, true, true };
+	// the band whose next SetEnable the box ignores, 0 none
+	std::atomic<int> ignore_set{0};
 	std::string last_soap;
 	// the MACs woken on LAN
 	std::vector<std::string> woken;
@@ -1825,7 +1840,10 @@ private:
 				return reply(c, 404, "");
 			if (action.find("#SetEnable") != std::string::npos) {
 				std::lock_guard<std::mutex> lk(m);
-				wlan[n] = last_soap.find("<NewEnable>1</NewEnable>") != std::string::npos;
+				int ig = n;
+				// this band once: the request is answered, nothing done
+				if (!ignore_set.compare_exchange_strong(ig, 0))
+					wlan[n] = last_soap.find("<NewEnable>1</NewEnable>") != std::string::npos;
 				return reply(c, 200, soap_reply("SetEnable", ""));
 			}
 			if (action.find("#GetInfo") != std::string::npos)
@@ -2458,6 +2476,20 @@ TEST_F(PluginsTest, FritzboxWlanAuto)
 	EXPECT_TRUE(wait_until([&] { return box.wlan[1] && box.wlan[2]; }, 5000))
 		<< read_file("status/fritzbox");
 	EXPECT_NE(read_file("status/fritzbox").find("activity light "), std::string::npos);
+
+	// only the 5 GHz band off: an activity switches it on too, and the
+	// box misses the first request for it, so it is asked again
+	box.wlan[2] = false;
+	ASSERT_TRUE(wait_until([] { return read_file("status/fritzbox").find("wlan 2 off") != std::string::npos; }, 10000))
+		<< read_file("status/fritzbox");
+	box.ignore_set = 2;
+	{
+		auto lk = dev->lock();
+		dev->data[PIO_OUT] ^= 1 << 2;
+	}
+	EXPECT_TRUE(wait_until([&] { return box.wlan[1] && box.wlan[2]; }, 5000))
+		<< read_file("status/fritzbox");
+	EXPECT_EQ(box.ignore_set, 0);
 
 	// anna leaves: away after the hold time, the WLAN off 3 s later
 	box.laptop_on = false;

@@ -390,6 +390,19 @@ The roles are `light`, `socket`, `fan`, `heating`, `blind` (outputs),
 `button`, `contact`, `motion` (inputs) and `none`, the default. An empty
 write resets the role to `none` and clears the room.
 
+Once per device, in10dfs gives every pin with func `BTN` and no role
+the role `button` (logged as `<device>: pin.N is a button (func BTN),
+role set`). It's done when the device's config is first known and
+marked with `"roles_auto": true` in its saved config, so a role you
+clear afterwards stays cleared.
+
+A pin without a room of its own is in the device's room
+(`/mnt/1wire/<rom>/room`), in the event lines, `/rooms/<room>/`,
+scripts and the web page. That room isn't stored with the pin:
+`pin.N/room` reads empty, and a room written there takes precedence.
+In `/rooms/<room>/` it only counts for pins with a role, so unused pins
+don't show up.
+
 A room is a name of letters, digits, `-` and `_`, no spaces, kept in
 lower case: `Kitchen` is written as `kitchen`. A room of an older
 config is converted when loaded (`Living Room` becomes `living_room`).
