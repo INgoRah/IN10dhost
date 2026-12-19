@@ -257,10 +257,15 @@ forever.
   are away (events `fritzbox user=anna home=1`, `fritzbox home=0`); `fritzbox/devices/list` has every device online,
   watched or not, as `<ip> <mac> <name>` lines. `fritzbox/wlan` is 1
   while the WLAN is on; writing 0 or 1 switches 2.4 and 5 GHz together
-  (option `wlan`, `[1, 2]`), the guest network stays as it is. By
+  (option `wlan`, `[1, 2]`), the guest network stays as it is. The
+bands are switched one after the other, and a band that didn't follow
+is asked up to two more times; the event names each band
+(`fritzbox wlan=1 bands=1:1,2:1 reason=motion`). The web switch only
+shows on with all bands on, otherwise which one is off. By
   itself: a light switched (watched by its state, so also one the
   owSlave switches itself or a PWM one), a motion detector or a button
-  (pin roles light, motion, button) switches it on - the box is asked
+  (pin roles light, motion, button) switches it on, also when only one
+band is off - the box is asked
   first, its WLAN may have gone off since the last poll - and counts as
   someone at home;
   it goes off after `wlan_off_away` minutes (30) with nobody at home

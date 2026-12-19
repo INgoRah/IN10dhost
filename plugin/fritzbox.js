@@ -100,7 +100,10 @@
  *                                 each: "<entry> <via> <seen>"
  *   fritzbox/wlan                 1 while the WLAN is on (one band at
  *                                 least), 0 off; write 1 or 0 (on, off)
- *                                 to switch both bands. Mind a board on
+ *                                 to switch both bands, one after the
+ *                                 other, a band that did not follow asked
+ *                                 again; an activity also switches a band
+ *                                 that alone is off. Mind a board on
  *                                 WLAN itself: off is off for it too
  *   fritzbox/call                 write a TR-064 call as JSON, read its
  *                                 answer (see below)
@@ -436,6 +439,18 @@ function wlan_on()
 	return list.some(n => wlan[n].on) ? 1 : 0;
 }
 
+/* the bands not as wanted (on: true/false), by their numbers */
+function wlan_not(on)
+{
+	return wlan_services().filter(n => wlan[n] && wlan[n].on != on);
+}
+
+/* "1:on 2:off" for the log */
+function wlan_bands()
+{
+	return wlan_services().filter(n => wlan[n]).map(n => n + ":" + (wlan[n].on ? 1 : 0)).join(",");
+}
+
 /* the WLAN went off: the hold time stands still until it is on again,
    then the time off is not counted */
 function wlan_seen(now)
@@ -457,29 +472,46 @@ function wlan_seen(now)
 	}
 }
 
-function wlan_switch(on, reason)
+/* All bands on or off, one after the other: the box restarts its radio
+   for each and may miss a second request sent meanwhile, and a request
+   may not get out at all ("http busy" during a poll). A band that did
+   not follow is asked again, twice at most. */
+const WLAN_TRIES = 3;
+function wlan_switch(on, reason, again, tries, err0)
 {
-	const list = wlan_services();
-	let left = list.length;
-	let first = "";
+	const list = again || wlan_services();
+	const n_try = (tries || 0) + 1;
+	let first = err0 || "";
 
 	wlan_busy = true;
-	for (const n of list)
-		soap(WLAN + n, "SetEnable", { NewEnable: on ? 1 : 0 }, function(err) {
+	const next = function(i) {
+		if (i >= list.length)
+			return done();
+		soap(WLAN + list[i], "SetEnable", { NewEnable: on ? 1 : 0 }, function(err) {
 			if (err)
 				first = first || err;
-			if (--left > 0)
-				return;
-			// what the box did, rather than what was asked
-			wlan_read(function(err2) {
-				wlan_busy = false;
-				if (first || err2) {
-					error = first || err2;
-					ow.log("fritzbox: wlan " + error);
-				}
-				ow.event("fritzbox wlan=" + wlan_on() + (reason ? " reason=" + reason : ""));
-			});
+			next(i + 1);
 		});
+	};
+	const done = function() {
+		// what the box did, rather than what was asked
+		wlan_read(function(err2) {
+			const wrong = wlan_not(on);
+			if (wrong.length && n_try < WLAN_TRIES) {
+				ow.log("fritzbox: wlan " + wrong.join(",") + " still " + (on ? "off" : "on") + ", again");
+				return wlan_switch(on, reason, wrong, n_try, first || err2);
+			}
+			wlan_busy = false;
+			if (first || err2) {
+				error = first || err2;
+				ow.log("fritzbox: wlan " + error);
+			}
+			if (wrong.length)
+				ow.log("fritzbox: wlan " + wrong.join(",") + " did not switch " + (on ? "on" : "off"));
+			ow.event("fritzbox wlan=" + wlan_on() + " bands=" + wlan_bands() + (reason ? " reason=" + reason : ""));
+		});
+	};
+	next(0);
 }
 
 function xml_unescape(s)
@@ -895,8 +927,8 @@ function activity(what, now)
 	if (opt("wlan_on_activity", true) === false || wlan_busy || services === null
 	    || !wlan_services().length)
 		return;
-	// known off: on at once
-	if (wlan_on() === 0) {
+	// known off, or a band of it: on at once, all of them
+	if (wlan_on() === 0 || wlan_not(true).length) {
 		ow.log("fritzbox: wlan on, " + what);
 		return wlan_switch(true, what);
 	}
@@ -908,8 +940,8 @@ function activity(what, now)
 	wlan_busy = true;
 	wlan_read(function(err) {
 		wlan_busy = false;
-		if (!err && wlan_on() === 0) {
-			ow.log("fritzbox: wlan on, " + what + " (it was off)");
+		if (!err && (wlan_on() === 0 || wlan_not(true).length)) {
+			ow.log("fritzbox: wlan on, " + what + " (" + (wlan_on() === 0 ? "it was off" : "a band was off") + ")");
 			wlan_switch(true, what);
 		}
 	});
@@ -1032,8 +1064,14 @@ function web_panels()
 
 	let net = [];
 	const w = wlan_on();
-	if (w !== null)
-		net.push({ label: "WLAN", on: w == 1, switch: WLAN_FILE });
+	if (w !== null) {
+		// on only with all bands on: switching it then gets the others on
+		const off = wlan_not(true);
+		let row = { label: "WLAN", on: w == 1 && !off.length, switch: WLAN_FILE };
+		if (w == 1 && off.length)
+			row.value = off.map(n => (wlan[n].ssid || "band " + n)).join(", ") + " off";
+		net.push(row);
+	}
 	if (home !== null)
 		net.push({ label: "Home", on: home,
 			value: (home ? "someone" : "nobody") + " since " + hhmm(home_since) });

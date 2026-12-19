@@ -1682,6 +1682,8 @@ public:
 	std::atomic<bool> laptop_on{true};
 	// WLANConfiguration:1..3, 2.4 GHz, 5 GHz and the guests
 	std::atomic<bool> wlan[4] = { false, true, true, true };
+	// the band whose next SetEnable the box ignores, 0 none
+	std::atomic<int> ignore_set{0};
 	std::string last_soap;
 	// the MACs woken on LAN
 	std::vector<std::string> woken;
@@ -1838,7 +1840,10 @@ private:
 				return reply(c, 404, "");
 			if (action.find("#SetEnable") != std::string::npos) {
 				std::lock_guard<std::mutex> lk(m);
-				wlan[n] = last_soap.find("<NewEnable>1</NewEnable>") != std::string::npos;
+				int ig = n;
+				// this band once: the request is answered, nothing done
+				if (!ignore_set.compare_exchange_strong(ig, 0))
+					wlan[n] = last_soap.find("<NewEnable>1</NewEnable>") != std::string::npos;
 				return reply(c, 200, soap_reply("SetEnable", ""));
 			}
 			if (action.find("#GetInfo") != std::string::npos)
@@ -2471,6 +2476,20 @@ TEST_F(PluginsTest, FritzboxWlanAuto)
 	EXPECT_TRUE(wait_until([&] { return box.wlan[1] && box.wlan[2]; }, 5000))
 		<< read_file("status/fritzbox");
 	EXPECT_NE(read_file("status/fritzbox").find("activity light "), std::string::npos);
+
+	// only the 5 GHz band off: an activity switches it on too, and the
+	// box misses the first request for it, so it is asked again
+	box.wlan[2] = false;
+	ASSERT_TRUE(wait_until([] { return read_file("status/fritzbox").find("wlan 2 off") != std::string::npos; }, 10000))
+		<< read_file("status/fritzbox");
+	box.ignore_set = 2;
+	{
+		auto lk = dev->lock();
+		dev->data[PIO_OUT] ^= 1 << 2;
+	}
+	EXPECT_TRUE(wait_until([&] { return box.wlan[1] && box.wlan[2]; }, 5000))
+		<< read_file("status/fritzbox");
+	EXPECT_EQ(box.ignore_set, 0);
 
 	// anna leaves: away after the hold time, the WLAN off 3 s later
 	box.laptop_on = false;
