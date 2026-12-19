@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdint>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -56,7 +58,25 @@ class Plugins : public IPluginFiles {
 		/* hands a plugin loaded after the start the lifecycle events it
 		   missed, see seen; to it alone, after its config is applied */
 		void catch_up(Plugin* plugin_ptr);
+		/* the event lines and points waiting for events_deliver() */
+		struct QueuedEvent {
+			string line;
+			int64_t ts;
+			bool logged;
+		};
+		std::deque<QueuedEvent> events_queue;
+		std::mutex events_mtx;
+		uint64_t events_dropped = 0;
 	public:
+		/* most waiting at once; older ones are dropped beyond it */
+		static constexpr size_t EVENTS_MAX = 5000;
+		/* Queues an event line or point (see Logger::set_event_sink());
+		   only takes events_mtx, so any thread may call it, also under a
+		   device lock. */
+		void event_push(const string& line, bool logged);
+		/* hands what was queued to the plugins, ACT_EVENT each, in order;
+		   from the poll worker, once a second. The number handed on. */
+		size_t events_deliver();
 		Plugins() { init(); }
 		// a destructor must not throw (std::terminate()): whatever
 		// cleanup() raises at shutdown is dropped, the logger may be

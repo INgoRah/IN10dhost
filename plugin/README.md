@@ -443,6 +443,7 @@ it. See [example.cpp](example.cpp), which adds `status/example` and
 | `ACT_DEV_CHANGE` | 8 | a device changed state | `data` = `{bus, rom, pio}` |
 | `ACT_DEV_WATCHDOG` | 9 | a ds2408 was reset by its watchdog, its cached outputs, levels, threshold and brightness are already restored | `val` = bus, `data` = `{bus, type, rom, status, brightness, threshold}`, `status` 0x88 for a watchdog, 0x80 for power-on or brown-out |
 | `ACT_DEV_WARN` | 10 | a device had a problem: a bad CRC. Raised next to the log line, after the device is unlocked | `val` = bus, `data` = `{bus, type, rom, kind, msg}`; `kind` is `"crc"` (reading dropped or retried) or `"crc_failed"` (a ds2408 register read failed its CRC on every retry, its cached state is stale) |
+| `ACT_EVENT` | 11 | an event line (`temp dev=Büro val=20.5`, `fritzbox wlan=0 ...`, also those of scripts) or a data point that isn't logged (`meter dev=control w=230 total=...` at each meter impulse); handed on in order with the next second, also when the log level hides events | `data` = `{line, kind, ts, logged}`, `ts` in ms since 1970 when it happened, `logged` false for a point |
 
 A plugin loaded after the start (`touch settings/plugins/<name>`, a
 reload) gets `ACT_INITIALIZED` and `ACT_READY` as far as they were sent
@@ -858,6 +859,52 @@ discovery. `status/hue` lists the lights with their ids, and how often
 the Echo searched, asked and switched - the place to look when
 discovery finds nothing. Anyone in the LAN can switch the lights this
 way, as with a real bridge.
+
+## influx
+
+Writes every event line and data point (see `ACT_EVENT`) to an
+InfluxDB 1.x, for graphs and dashboards, e.g. Grafana. Each becomes one
+line of the line protocol with the time it happened:
+
+```
+temp,dev=wohnzimmer val=20.75 1734600000000
+output,role=light,room=wohnzimmer,name=Bild,dev=29.0301FCFE667726,pin=0 on=1 1734600001000
+meter,dev=control w=230,total=8684670 1734600002000
+```
+
+The keys in `tags` (room, dev, name, role, pin, ...) become tags; every
+other value is a field, a number as a number, anything else as a string
+(`hum="50>33"`). An event without any `key=value` gets the field `n=1`.
+`meter` is the power at each meter impulse (W), with the meter count
+(Wh) as `total`; the energy per hour is
+`non_negative_difference(last("total"))` grouped by 1h.
+
+```json
+"influx": { "url": "http://localhost:8086", "db": "in10d" }
+```
+
+| option | default | |
+| --- | --- | --- |
+| `url` | `http://localhost:8086` | the InfluxDB, 1.x API |
+| `db` | `in10d` | made with `CREATE DATABASE` when missing |
+| `user`, `password` | empty | with authentication only |
+| `interval` | 10 s | between two writes |
+| `max_buffer` | 20000 | lines kept while it can't write; older ones are dropped |
+| `kinds` | `[]` | only these kinds, e.g. `["temp", "meter"]`; all when empty |
+| `skip` | `[]` | kinds left out, e.g. `["input"]` |
+| `points` | true | the data points too (meter), not only the logged events |
+| `tags` | room, dev, name, role, pin, rom, reason, via, by, why, user, device, press, shadow, phase | the keys written as tags |
+
+While the database can't be reached the lines wait in memory and the
+time between tries grows up to 5 minutes; a batch the database refuses
+as bad (HTTP 400) is dropped, so it can't block the rest.
+`cat /mnt/1wire/status/influx` shows what was sent, what waits and the
+last error. Built only with libcurl.
+
+A starter Grafana dashboard (temperatures, heating targets and relays,
+power, energy per hour, lights, outside, windows) is in the deploy
+repository, `grafana/in10d-dashboard.json`; import it and pick the
+InfluxDB data source.
 
 ## Script options
 

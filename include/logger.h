@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <string>
 #ifdef TESTING
@@ -48,6 +49,16 @@ public:
     STATIC void warn(const std::string& msg) { log(LogLevel::WARN, msg);}
     STATIC void error(const std::string& msg) { log(LogLevel::ERROR, msg);}
     STATIC void event(const std::string& msg) { log(LogLevel::EVENT, msg);}
+    /* A data point, "<kind> key=value ...", for the event sink only and
+       never written to the log: values too frequent for the journal,
+       e.g. the power at each meter impulse. */
+    void point(const std::string& msg);
+    /* Gets every event line (logged true), whatever the log level
+       shows, and every point (logged false); set once at the start.
+       Called on the thread that logs, maybe under a device lock: it
+       must only queue the line. */
+    using EventSink = std::function<void(const std::string& line, bool logged)>;
+    void set_event_sink(EventSink sink);
     /* " key=value" for an event line; the value in double quotes when
        it is empty or has a blank, a quote or a '=' (a quote in it as
        \") */
@@ -76,6 +87,9 @@ private:
 	TEST_FRIENDS_LOGGER
 #endif
 	Recent recent_warn, recent_err;
+	std::mutex sink_mtx;
+	EventSink sink;
+	void to_sink(const std::string& msg, bool logged);
 };
 
 #endif

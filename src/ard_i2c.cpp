@@ -487,6 +487,12 @@ int Ard_i2c::interrupt() {
 			*/
 			power = (int)(1000 * (3600 / diff) / 500);
 			alarm = true;
+			// each impulse for the plugins (a database), not the journal;
+			// the first after the start has no interval yet
+			if (diff < 24 * 3600)
+				logger.point("meter" + Logger::kv("dev", display_name()) +
+					Logger::kv("w", std::to_string(power)) +
+					Logger::kv("total", std::to_string(power_total)));
 		}
 		// 0x40: more queued (one power impulse per read)
 		return (status & 0x40) ? 1 : 0;
