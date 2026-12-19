@@ -958,14 +958,20 @@ TEST_F(SwTest, Events)
 	fs_ops.write("/29.0201abbd66779a/pin.2/role", "motion", 6, 0, nullptr);
 	fs_ops.write("/29.0201abbd66779a/pin.2/room", "Hall", 4, 0, nullptr);
 	fs_ops.write("/29.0201abbd66779a/pin.2/name", "PIR", 3, 0, nullptr);
+	// an output on the source device: its latch is no press
+	char cfg_old[8] = {};
+	fs_ops.read("/29.0201abbd66779a/pin.0/func", cfg_old, sizeof(cfg_old) - 1, 0, nullptr);
+	fs_ops.write("/29.0201abbd66779a/pin.0/func", "33", 3, 0, nullptr);
+	fs_ops.write("/29.0201abbd66779a/pin.0/role", "light", 5, 0, nullptr);
 	fs_ops.write("/29.0202abbd6677d4/PIO.0", "0", 2, 0, nullptr);
 	strcpy(buf, "1 2 3 2 2 0");
 	EXPECT_GT(fs_ops.write("/switches/add", buf, strlen(buf) + 1, 0, nullptr), 0);
 
 	ds2408* dev = (ds2408*)ow.find(0x290201ABBD66779A);
 	ASSERT_NE(dev, nullptr);
+	ASSERT_TRUE(dev->pin_is_output(0));
 	dev->data[PIO_LS] = 0x04;
-	dev->data[PIO_LATCH] = 0x04;
+	dev->data[PIO_LATCH] = 0x05;
 	dev->data[PIO_TIME] = 0xff;
 
 	LogLevel lvl = logger.get_level();
@@ -980,10 +986,12 @@ TEST_F(SwTest, Events)
 	EXPECT_NE(out.find(" pin=2 press=short level=1\n"), std::string::npos) << out;
 	EXPECT_NE(out.find("<5>output role=light room=living name=\"Ceiling light\" dev="), std::string::npos) << out;
 	EXPECT_NE(out.find(" pin=0 on=1\n"), std::string::npos) << out;
+	EXPECT_EQ(out.find(" pin=0 press="), std::string::npos) << out;
 	EXPECT_EQ(out.find("not an event"), std::string::npos) << out;
 
 	for (const char* f : { "pin.0/role", "pin.0/room", "pin.0/name" })
 		fs_ops.write((std::string("/29.0202abbd6677d4/") + f).c_str(), "", 0, 0, nullptr);
-	for (const char* f : { "pin.2/role", "pin.2/room", "pin.2/name" })
+	for (const char* f : { "pin.2/role", "pin.2/room", "pin.2/name", "pin.0/role" })
 		fs_ops.write((std::string("/29.0201abbd66779a/") + f).c_str(), "", 0, 0, nullptr);
+	fs_ops.write("/29.0201abbd66779a/pin.0/func", cfg_old, strlen(cfg_old), 0, nullptr);
 }

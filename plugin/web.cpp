@@ -362,6 +362,9 @@ private:
 		std::map<std::string, Room> rooms;
 
 		for (const auto& p : devices->pins()) {
+			// a button has no state worth showing, only its presses
+			if (p.role == PinRole::button)
+				continue;
 			json o{
 				{ "rom", p.rom },
 				{ "pin", p.pin },

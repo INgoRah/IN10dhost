@@ -838,6 +838,8 @@ int OwDevices::dev_poll()
 	if (elapsed >= 1000) {
 		last_sec = now;
 		cnt = plugins.action(ACT_PERIODIC_SECOND);
+		// the event lines and points of the last second
+		plugins.events_deliver();
 		ds->log_event('3',cnt);
 		// off timers of timed switches, 1 second resolution
 		swHdl.timer_poll();

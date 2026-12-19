@@ -94,9 +94,35 @@ json ds2408::to_json() const {
 	j["threshold"] = threshold;
 	j["brightness"] = brightness;
 	j["pins"] = pins;
+	if (roles_auto)
+		j["roles_auto"] = true;
 
 	return j;
 };
+
+/* Once per device: a pin with func BTN and no role gets the role button.
+   Only with a known config (not all 0 or ff, as before the first read);
+   called with the device lock held. */
+void ds2408::auto_roles()
+{
+	if (roles_auto)
+		return;
+	bool known = false;
+	for (int i = 0; i < 8; i++) {
+		uint8_t f = cfg[CFG_PIN_ID + i];
+		if (f != 0 && f != 0xff)
+			known = true;
+	}
+	if (!known)
+		return;
+	for (int i = 0; i < 8; i++) {
+		if (cfg[CFG_PIN_ID + i] == 0x10 && pins[i].role == PinRole::none) {
+			pins[i].role = PinRole::button;
+			logger.info(std::format("{}: pin.{} is a button (func BTN), role set", display_name(), i));
+		}
+	}
+	roles_auto = true;
+}
 
 void ds2408::from_json(const json& j) {
 	auto lk = lock();
@@ -121,6 +147,8 @@ void ds2408::from_json(const json& j) {
 		for (size_t i = 0; i < names.size() && i < pins.size(); i++)
 			names.at(i).get_to(pins[i].name);
 	}
+	roles_auto = j.value("roles_auto", false);
+	auto_roles();
 }
 
 // --- fs_table.h handlers -----------------------------------------------
@@ -396,9 +424,14 @@ std::string ds2408::pin_label(int pio) const
 	auto lk = lock();
 	if (pio < 0 || pio > 7)
 		return std::string("?");
-	if (pins[pio].name.empty())
-		return std::format("PIO.{}", pio);
-	return pins[pio].name;
+	if (!pins[pio].name.empty())
+		return pins[pio].name;
+	// as its file: PIO.N for an output, sensed.N for an input; PIO.N
+	// while the pin's func is not known
+	uint8_t f = cfg[CFG_PIN_ID + pio];
+	if (f != 0 && f != 0xff && !pin_is_output(pio))
+		return std::format("sensed.{}", pio);
+	return std::format("PIO.{}", pio);
 }
 
 // Handled here rather than by the base class, whose fs_write() matches
@@ -428,7 +461,7 @@ std::string ds2408::room(int pio) const
 	auto lk = lock();
 	if (pio < 0 || pio > 7)
 		return std::string();
-	return pins[pio].room;
+	return pin_room(pio);
 }
 
 PinInfo ds2408::pin_info(int i) const
@@ -437,6 +470,7 @@ PinInfo ds2408::pin_info(int i) const
 	PinInfo info;
 
 	static_cast<Pin&>(info) = pins[i];
+	info.room = pin_room(i);
 	info.name = pin_label(i);
 	info.rom = rom;
 	info.pin = i;
@@ -460,7 +494,10 @@ void ds2408::room_pins_get(std::vector<PinInfo>& out, const std::string& room) c
 {
 	auto lk = lock();
 	for (int i = 0; i < 8; i++) {
-		if (pins[i].room.empty() || (!room.empty() && pins[i].room != room))
+		// the device's room only counts for a pin in use (with a role)
+		const std::string& r = pins[i].room.empty() && pins[i].role != PinRole::none
+			? OwDev::room : pins[i].room;
+		if (r.empty() || (!room.empty() && r != room))
 			continue;
 		out.push_back(pin_info(i));
 	}
@@ -1054,11 +1091,11 @@ json ds2408::out_event(int i, bool on, int level)
 		{"on", on},
 		{"name", pin_label(i)},
 		{"role", pin_role_str(pins[i].role)},
-		{"room", pins[i].room}
+		{"room", pin_room(i)}
 	};
 	std::string line = "output" +
 		Logger::kv("role", pin_role_str(pins[i].role)) +
-		Logger::kv("room", pins[i].room) +
+		Logger::kv("room", pin_room(i)) +
 		Logger::kv("name", pin_label(i)) +
 		Logger::kv("dev", display_name()) +
 		Logger::kv("pin", std::to_string(i)) +
@@ -1338,6 +1375,7 @@ int ds2408::cfg_read()
 			tmp[i] = ds->read ();
 	}
 	std::memcpy(cfg, tmp, DS2408_CFG_SIZE - 1);
+	auto_roles();
 #endif
 	return len;
 }
@@ -1379,6 +1417,7 @@ int ds2408::cfg_write(const uint8_t* data, int len)
 	// data may be this->cfg itself, just written back
 	if (data != cfg)
 		std::memcpy(cfg, data, len);
+	auto_roles();
 	return len;
 }
 
