@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <chrono>
 #include <iostream>
 #include <filesystem>
 #include <unistd.h>
@@ -601,6 +602,33 @@ json Plugins::save()
 	}
 
 	return j;
+}
+
+void Plugins::event_push(const string& line, bool logged)
+{
+	auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count();
+	std::lock_guard<std::mutex> lk(events_mtx);
+	if (events_queue.size() >= EVENTS_MAX) {
+		events_queue.pop_front();
+		events_dropped++;
+	}
+	events_queue.push_back({ line, (int64_t)ms, logged });
+}
+
+size_t Plugins::events_deliver()
+{
+	std::deque<QueuedEvent> q;
+	{
+		std::lock_guard<std::mutex> lk(events_mtx);
+		q.swap(events_queue);
+	}
+	for (const auto& e : q) {
+		json d{ { "line", e.line }, { "kind", e.line.substr(0, e.line.find(' ')) },
+			{ "ts", e.ts }, { "logged", e.logged } };
+		action(ACT_EVENT, 0, &d);
+	}
+	return q.size();
 }
 
 int Plugins::action(int code, int val, const json* data)

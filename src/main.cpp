@@ -32,6 +32,9 @@
 #include "switch_handler.h"
 #include "ard_i2c.h"
 #include "cli.h"
+#include "plugins.h"
+
+extern Plugins plugins;
 
 Logger logger;
 
@@ -309,6 +312,10 @@ string setup()
 	}
 	logger.info("Data file: " + f);
 	logger.set_level(LogLevel::INFO);
+	// every event line and data point to the plugins, see ACT_EVENT
+	logger.set_event_sink([](const std::string& line, bool logged) {
+		plugins.event_push(line, logged);
+	});
 	fs_init(&fs_ops);
 	// resets dev_list/cache.devices/timers to a clean slate; must run
 	// before load() populates them, not after (it would wipe out

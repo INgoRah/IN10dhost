@@ -48,7 +48,12 @@ enum action_code {
 	ACT_ALARM_AFTER = 7,
 	ACT_DEV_CHANGE = 8,
 	ACT_DEV_WATCHDOG = 9,
-	ACT_DEV_WARN = 10
+	ACT_DEV_WARN = 10,
+	/* an event line or a data point (see Logger::point()), handed on
+	   with the next second: data {"line": "<kind> key=value ...",
+	   "kind": "<kind>", "ts": ms since 1970 when it happened,
+	   "logged": false for a point} */
+	ACT_EVENT = 11
 };
 
 /* Payload handed to Plugin::action().

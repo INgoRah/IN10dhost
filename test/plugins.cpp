@@ -3904,3 +3904,156 @@ TEST_F(PluginsTest, WebLogs)
 	plugins.cleanup();
 	std::filesystem::remove_all(dir);
 }
+
+/* A fake InfluxDB 1.x: "database not found" until the database is made,
+   then takes every write */
+class FakeInflux {
+public:
+	static constexpr int PORT = 18097;
+	std::mutex m;
+	std::string writes, queries, last_query_line;
+	std::atomic<bool> db_made{false};
+
+	bool start()
+	{
+		fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		int one = 1;
+		if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0)
+			return false;
+		sockaddr_in a{};
+		a.sin_family = AF_INET;
+		a.sin_port = htons(PORT);
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (::bind(fd, (sockaddr*)&a, sizeof(a)) != 0 || ::listen(fd, 8) != 0)
+			return false;
+		th = std::thread([this] { run(); });
+		return true;
+	}
+	~FakeInflux()
+	{
+		stop = true;
+		if (fd >= 0)
+			::shutdown(fd, SHUT_RDWR);
+		if (th.joinable())
+			th.join();
+		if (fd >= 0)
+			::close(fd);
+	}
+	std::string got()
+	{
+		std::lock_guard<std::mutex> lk(m);
+		return writes;
+	}
+
+private:
+	int fd = -1;
+	std::atomic<bool> stop{false};
+	std::thread th;
+
+	static void reply(int c, int status, const std::string& body)
+	{
+		std::string r = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Type: application/json\r\n"
+			"Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+		(void)::send(c, r.data(), r.size(), MSG_NOSIGNAL);
+	}
+
+	void run()
+	{
+		while (!stop) {
+			int c = ::accept(fd, nullptr, nullptr);
+			if (c < 0)
+				return;
+			timeval tv{ 2, 0 };
+			setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+			std::string req;
+			char buf[8192];
+			ssize_t n;
+			size_t need = std::string::npos;
+			while ((n = ::recv(c, buf, sizeof(buf), 0)) > 0) {
+				req.append(buf, (size_t)n);
+				size_t he = req.find("\r\n\r\n");
+				if (he != std::string::npos && need == std::string::npos) {
+					std::string low = req.substr(0, he);
+					std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+					size_t p = low.find("content-length:");
+					need = he + 4 + (p == std::string::npos ? 0 : std::strtoul(low.c_str() + p + 15, nullptr, 10));
+				}
+				if (need != std::string::npos && req.size() >= need)
+					break;
+			}
+			size_t he = req.find("\r\n\r\n");
+			std::string body = he == std::string::npos ? "" : req.substr(he + 4);
+			std::string first = req.substr(0, req.find("\r\n"));
+			std::lock_guard<std::mutex> lk(m);
+			if (first.find("POST /query ") == 0) {
+				queries += body + "\n";
+				db_made = true;
+				reply(c, 200, R"({"results":[{"statement_id":0}]})");
+			} else if (first.find("POST /write?db=in10d&precision=ms ") == 0) {
+				if (!db_made) {
+					reply(c, 404, R"({"error":"database not found: \"in10d\""})");
+				} else {
+					writes += body;
+					reply(c, 204, "");
+				}
+			} else
+				reply(c, 404, "{}");
+			::close(c);
+		}
+	}
+};
+
+/* every event line and point to the plugins (ACT_EVENT), and from there
+   into an InfluxDB, the database made when missing */
+TEST_F(PluginsTest, InfluxWrite)
+{
+	if (!std::filesystem::exists(exec_path() / "libinflux.so"))
+		GTEST_SKIP() << "built without libcurl";
+	FakeInflux db;
+	ASSERT_TRUE(db.start());
+
+	plugins.load(json{ { "influx", { { "url", "http://127.0.0.1:" + std::to_string(FakeInflux::PORT) },
+		{ "interval", 1 }, { "skip", { "input" } } } } });
+	logger.set_event_sink([](const std::string& line, bool logged) { plugins.event_push(line, logged); });
+	LogLevel lvl = logger.get_level();
+	// the plugins get the events also when the log does not show them
+	logger.set_level(LogLevel::NONE);
+	logger.event("temp dev=Büro room=buero val=20.5");
+	logger.point("meter dev=control w=230 total=100");
+	logger.event("output role=light room=wohnzimmer name=\"Küche Tisch\" dev=x pin=1 on=1");
+	logger.event("window room=wohnzimmer dev=wohnzimmer open=1 hum=50>33");
+	logger.event("input role=button room=hall name=sensed.3 dev=y pin=3 press=short level=1");
+	logger.event("scene tv on");
+	logger.set_level(lvl);
+	EXPECT_EQ(plugins.events_deliver(), 6u);
+
+	std::string w;
+	for (int i = 0; i < 100 && (w = db.got()).find("scene") == std::string::npos; i++)
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	logger.set_event_sink(nullptr);
+	EXPECT_TRUE(db.db_made);
+	{
+		std::lock_guard<std::mutex> lk(db.m);
+		EXPECT_NE(db.queries.find("q=CREATE%20DATABASE%20%22in10d%22"), std::string::npos) << db.queries;
+	}
+	EXPECT_NE(w.find("temp,dev=Büro,room=buero val=20.5 "), std::string::npos) << w;
+	EXPECT_NE(w.find("meter,dev=control w=230,total=100 "), std::string::npos) << w;
+	EXPECT_NE(w.find("output,role=light,room=wohnzimmer,name=Küche\\ Tisch,dev=x,pin=1 on=1 "), std::string::npos) << w;
+	// not a number: a string field
+	EXPECT_NE(w.find("window,room=wohnzimmer,dev=wohnzimmer open=1,hum=\"50>33\" "), std::string::npos) << w;
+	// without key=value: counted
+	EXPECT_NE(w.find("scene n=1 "), std::string::npos) << w;
+	// skipped
+	EXPECT_EQ(w.find("input"), std::string::npos) << w;
+	// the time it happened, ms
+	size_t p = w.find("temp,");
+	std::string ts = w.substr(w.find(' ', w.find(' ', p) + 1) + 1, 13);
+	auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count();
+	EXPECT_LT(std::llabs(std::stoll(ts) - now), 60000) << ts;
+
+	char buf[512] = {};
+	ASSERT_GT(plugins.file_read("status/influx", buf, sizeof(buf) - 1), 0);
+	EXPECT_NE(std::string(buf).find("sent 5 waiting 0 dropped 0"), std::string::npos) << buf;
+	plugins.cleanup();
+}
