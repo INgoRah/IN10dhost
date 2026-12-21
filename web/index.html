@@ -56,6 +56,9 @@ main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(au
 .room h2 .h { margin-left: .5rem; color: var(--muted); font-size: .95rem; font-weight: normal; }
 .big { font-size: 2.4rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 .sub { color: var(--muted); font-size: .9rem; }
+.spark { display: block; width: 100%; height: 28px; margin: .1rem 0 .4rem; color: var(--muted); overflow: visible; }
+.spark.pw { color: var(--on); }
+.spark.tp { color: var(--heat); }
 .power .now { display: flex; align-items: baseline; gap: .75rem; margin: .25rem 0 .5rem; }
 .row { display: flex; align-items: center; gap: .6rem; padding: .45rem 0; border-top: 1px solid var(--line); }
 .row .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -266,6 +269,72 @@ function tempRow(t) {
 	return row;
 }
 
+// --- the sparklines: the last 24 h from /api/history (InfluxDB) ---
+let hist = null;
+
+// an SVG line of values (null: a gap), an area below it with area
+function spark(values, cls, unit, area) {
+	const pts = (values || []).map((v, i) => [i, v]).filter(p => typeof p[1] === "number");
+	if (pts.length < 2) return null;
+	const W = 100, H = 20, n = Math.max(values.length - 1, 1);
+	let lo = Math.min(...pts.map(p => p[1])), hi = Math.max(...pts.map(p => p[1]));
+	const min = lo, max = hi;
+	if (area) lo = Math.min(lo, 0);
+	if (hi - lo < 0.5) { const m = (hi + lo) / 2; hi = m + 0.25; lo = m - 0.25; }
+	const x = i => (i / n * W).toFixed(1), y = v => (H - (v - lo) / (hi - lo) * H).toFixed(1);
+	let line = "", fill = "", prev = -2;
+	for (const [i, v] of pts) {
+		if (i !== prev + 1) {
+			if (fill) fill += `L${x(prev)},${H}Z`;
+			line += `M${x(i)},${y(v)}`;
+			fill += `M${x(i)},${H}L${x(i)},${y(v)}`;
+		} else {
+			line += `L${x(i)},${y(v)}`;
+			fill += `L${x(i)},${y(v)}`;
+		}
+		prev = i;
+	}
+	fill += `L${x(prev)},${H}Z`;
+	const ns = "http://www.w3.org/2000/svg";
+	const svg = document.createElementNS(ns, "svg");
+	svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+	svg.setAttribute("preserveAspectRatio", "none");
+	svg.setAttribute("class", "spark " + cls);
+	const t = document.createElementNS(ns, "title");
+	t.textContent = `last 24 h: ${min}–${max} ${unit}`;
+	svg.append(t);
+	if (area) {
+		const a = document.createElementNS(ns, "path");
+		a.setAttribute("d", fill);
+		a.setAttribute("fill", "currentColor");
+		a.setAttribute("fill-opacity", "0.2");
+		svg.append(a);
+	}
+	const l = document.createElementNS(ns, "path");
+	l.setAttribute("d", line);
+	l.setAttribute("fill", "none");
+	l.setAttribute("stroke", "currentColor");
+	l.setAttribute("stroke-width", "1.5");
+	l.setAttribute("vector-effect", "non-scaling-stroke");
+	svg.append(l);
+	return svg;
+}
+
+function tempSpark(name) {
+	return hist && hist.temps ? spark(hist.temps[name], "tp", "°C", false) : null;
+}
+
+let lastState = null;
+async function loadHistory() {
+	try {
+		const r = await fetch("/api/history");
+		hist = r.ok ? await r.json() : null;
+	} catch (e) {
+		hist = null;
+	}
+	if (lastState) render(lastState);
+}
+
 function fmtPower(w) {
 	if (w === null || w === undefined) return "–";
 	return w >= 1000 ? (w / 1000).toFixed(2) + " kW" : w + " W";
@@ -283,6 +352,19 @@ function powerCard(meters) {
 	now.append(el("span", "big", known.length ? fmtPower(known.reduce((a, m) => a + m.power, 0)) : "–"),
 		el("span", "sub", "total " + fmtEnergy(meters.reduce((a, m) => a + m.total, 0))));
 	card.append(now);
+	const ps = hist ? spark(hist.power, "pw", "W", true) : null;
+	if (ps) card.append(ps);
+	// today up to now and yesterday, all meters together; "≥" where
+	// in10dfs did not run all of the day
+	for (const [label, key] of [["Today", "today"], ["Yesterday", "yesterday"]]) {
+		const known = meters.filter(m => m[key] !== null && m[key] !== undefined);
+		if (!known.length) continue;
+		const part = known.some(m => m[key + "_partial"]) || known.length < meters.length;
+		const row = el("div", "row");
+		row.append(el("span", "ic on", "⚡"), el("span", "n", label),
+			el("span", "v", (part ? "≥ " : "") + fmtEnergy(known.reduce((a, m) => a + m[key], 0))));
+		card.append(row);
+	}
 	// several meters: each on its own
 	if (meters.length > 1)
 		for (const m of meters) {
@@ -509,6 +591,9 @@ function heatRoom(h, r) {
 	hd.append(el("span", "t", fmtTemp(r.temp)));
 	if (r.hum !== null && r.hum !== undefined) hd.append(el("span", "h", "💧 " + fmtHum(r.hum)));
 	card.append(hd);
+	// the room's temperature over the last 24 h
+	const ts = tempSpark(r.sensor || r.name);
+	if (ts) card.append(ts);
 	const tg = el("div", "tg");
 	tg.append(el("span", "sub", "target"), el("b", null, fmtTemp(r.target)));
 	const why = el("span", "badge" + (r.why === "boost" || r.why === "preheat" ? " hot"
@@ -569,6 +654,7 @@ let dragging = false;
 let pending = null;
 
 function render(state) {
+	lastState = state;
 	if (dragging) {
 		pending = state;
 		return;
@@ -623,6 +709,8 @@ function connect() {
 	// at once, and every few seconds while there are no live updates
 	refresh();
 	setInterval(() => { if (!live) refresh(); }, 5000);
+	loadHistory();
+	setInterval(loadHistory, 5 * 60000);
 	if (!window.EventSource) return;
 	const es = new EventSource("/api/events");
 	es.onopen = () => { live = true; $conn.classList.add("live"); showError(""); };

@@ -73,6 +73,7 @@ json Ard_i2c::to_json() const {
 			{ "hour", hour_key }, { "hour_start", hour_start }, { "hour_partial", hour_partial },
 			{ "day", day_key }, { "day_start", day_start }, { "day_partial", day_partial },
 			{ "last_hour", last_hour_wh }, { "last_day", last_day_wh },
+			{ "last_day_key", last_day_key }, { "last_day_partial", last_day_partial },
 			{ "saved", (long long)std::time(nullptr) } };
 
 	return j;
@@ -106,6 +107,8 @@ void Ard_i2c::from_json(const json& j) {
 		};
 		str("hour", hour_key);
 		str("day", day_key);
+		str("last_day_key", last_day_key);
+		flag("last_day_partial", last_day_partial);
 		num("hour_start", hour_start);
 		num("day_start", day_start);
 		num("last_hour", last_hour_wh);
@@ -177,8 +180,11 @@ void Ard_i2c::energy_tick(std::time_t now)
 		bool seen = day_key == prev_d;
 		if (seen) {
 			int wh = line("day", day_key, day_start, day_partial || first);
-			if (wh >= 0)
+			if (wh >= 0) {
 				last_day_wh = wh;
+				last_day_key = day_key;
+				last_day_partial = day_partial || first;
+			}
 		}
 		day_partial = !seen || first;
 		day_key = d;
@@ -684,6 +690,31 @@ int Ard_i2c::w_mode(const char* buf, size_t size, int)
 	} catch (const std::out_of_range&) {
 		return -EINVAL;
 	}
+}
+
+void Ard_i2c::meter_days(int& today, bool& today_partial, int& yesterday, bool& yesterday_partial,
+	std::time_t now) const
+{
+	auto lk = lock();
+	if (now == 0)
+		now = std::time(nullptr);
+	auto key = [](std::time_t t) {
+		std::tm tm{};
+		char b[16];
+		localtime_r(&t, &tm);
+		std::strftime(b, sizeof(b), "%F", &tm);
+		return std::string(b);
+	};
+	std::tm y{};
+	localtime_r(&now, &y);
+	y.tm_mday -= 1;
+	y.tm_hour = 12;
+	y.tm_isdst = -1;
+	today = day_key == key(now) && day_start >= 0 && power_total >= day_start ? power_total - day_start : -1;
+	today_partial = day_partial;
+	bool yd = last_day_wh >= 0 && last_day_key == key(std::mktime(&y));
+	yesterday = yd ? last_day_wh : -1;
+	yesterday_partial = yd && last_day_partial;
 }
 
 bool Ard_i2c::meter_get(int& w, int& total) const

@@ -1786,6 +1786,18 @@ TEST_F(FsTest, ArduinoEnergy) {
 
 	// a quick restart within the hour: it goes on where it was
 	m->power_total += 40;
+	// today up to now and yesterday, for the web page
+	int today, yest;
+	bool tp, yp;
+	m->meter_days(today, tp, yest, yp, t + 5400 + 30);
+	EXPECT_EQ(today, 40);
+	EXPECT_FALSE(tp);
+	EXPECT_EQ(yest, 130);
+	EXPECT_TRUE(yp);	// counted from 22:30 only
+	// a day later neither is known any more
+	m->meter_days(today, tp, yest, yp, t + 5400 + 2 * 86400);
+	EXPECT_EQ(today, -1);
+	EXPECT_EQ(yest, -1);
 	json j = m->to_json();
 	Ard_i2c r;
 	r.from_json(j);
@@ -1796,6 +1808,9 @@ TEST_F(FsTest, ArduinoEnergy) {
 	r.energy_tick(t + 9000 + 1);
 	EXPECT_EQ(r.last_hour_wh, 50);
 	EXPECT_EQ(r.last_day_wh, 130);
+	// yesterday's value survives the restart with its date
+	r.meter_days(today, tp, yest, yp, t + 9000 + 1);
+	EXPECT_EQ(yest, 130);
 
 	// down for an hour: the hour saved is too old to count, the
 	// running one is partial

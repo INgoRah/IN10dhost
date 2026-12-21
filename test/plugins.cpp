@@ -1250,6 +1250,12 @@ TEST_F(PluginsTest, WebState)
 	EXPECT_EQ(hall["temps"][0]["rom"], "28.0501FAFE6677A0");
 	EXPECT_EQ(hall["temps"][0]["hum"], 60);
 	EXPECT_TRUE(j["meters"].is_array()) << body;
+	// each meter tells today's and yesterday's energy, null if unknown
+	for (const auto& m : j["meters"]) {
+		EXPECT_TRUE(m.contains("today")) << body;
+		EXPECT_TRUE(m.contains("yesterday")) << body;
+		EXPECT_TRUE(m["yesterday"].is_null() || m["yesterday"].is_number()) << body;
+	}
 
 	// a PWM output: a level instead of on/off
 	std::string role3 = "pin.3/role", room3 = "pin.3/room";
@@ -2997,6 +3003,8 @@ TEST_F(PluginsTest, HeatingScript)
 		<< read_file("status/heating");
 	json hw = json::parse(read_file("heating/state"), nullptr, false);
 	EXPECT_EQ(hw["rooms"][0]["windows"].size(), 1u) << hw.dump();
+	// the sensor's name, which the sparkline of the room is found by
+	EXPECT_EQ(hw["rooms"][0]["sensor"], sen->display_name()) << hw.dump();
 	dev->data[PIO_LS] = 0x00;
 	plugins.action(ACT_PERIODIC_SECOND);
 	EXPECT_TRUE(on(2));
@@ -3912,6 +3920,9 @@ public:
 	static constexpr int PORT = 18097;
 	std::mutex m;
 	std::string writes, queries, last_query_line;
+	// the answer to a GET /query (the web plugin's sparklines)
+	std::string select_reply;
+	std::atomic<int> selects{0};
 	std::atomic<bool> db_made{false};
 
 	bool start()
@@ -3985,7 +3996,11 @@ private:
 			std::string body = he == std::string::npos ? "" : req.substr(he + 4);
 			std::string first = req.substr(0, req.find("\r\n"));
 			std::lock_guard<std::mutex> lk(m);
-			if (first.find("POST /query ") == 0) {
+			if (first.find("GET /query?") == 0) {
+				last_query_line = first;
+				selects++;
+				reply(c, 200, select_reply);
+			} else if (first.find("POST /query ") == 0) {
 				queries += body + "\n";
 				db_made = true;
 				reply(c, 200, R"({"results":[{"statement_id":0}]})");
@@ -4005,6 +4020,64 @@ private:
 
 /* every event line and point to the plugins (ACT_EVENT), and from there
    into an InfluxDB, the database made when missing */
+TEST_F(PluginsTest, WebHistory)
+{
+	if (!web_available())
+		GTEST_SKIP() << "no web plugin";
+	FakeInflux db;
+	ASSERT_TRUE(db.start());
+	int64_t step = 30 * 60 * 1000;
+	int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count();
+	int64_t cur = now / step * step;
+	// 250 Wh in the step an hour ago: 500 W; a sensor two steps ago
+	db.select_reply = json{ { "results", json::array({
+		{ { "statement_id", 0 }, { "series", json::array({ { { "name", "meter" },
+			{ "columns", { "time", "non_negative_difference" } },
+			{ "values", json::array({ json::array({ cur - 2 * step, 250 }), json::array({ cur - 100 * step, 9 }) }) } } }) } },
+		{ { "statement_id", 1 }, { "series", json::array({ { { "name", "temp" }, { "tags", { { "dev", "wohnzimmer" } } },
+			{ "columns", { "time", "mean" } },
+			{ "values", json::array({ json::array({ cur - 3 * step, 20.849 }) }) } } }) } } }) } }.dump();
+	json conf{ { "web", { { "port", WEB_PORT }, { "bind", "127.0.0.1" },
+		{ "influx", "http://127.0.0.1:" + std::to_string(FakeInflux::PORT) } } } };
+	plugins.load(conf);
+
+	auto [st, body] = http("GET", "/api/history");
+	ASSERT_EQ(st, 200) << body;
+	json h = json::parse(body, nullptr, false);
+	ASSERT_TRUE(h.is_object()) << body;
+	EXPECT_EQ(h["step"], step);
+	ASSERT_EQ(h["power"].size(), 48u) << body;
+	EXPECT_EQ(h["power"][45], 500) << body;
+	EXPECT_TRUE(h["power"][44].is_null()) << body;
+	ASSERT_TRUE(h["temps"].contains("wohnzimmer")) << body;
+	EXPECT_DOUBLE_EQ(h["temps"]["wohnzimmer"][44].get<double>(), 20.8) << body;
+	{
+		std::lock_guard<std::mutex> lk(db.m);
+		EXPECT_NE(db.last_query_line.find("GET /query?db=in10d&epoch=ms&q=SELECT"), std::string::npos)
+			<< db.last_query_line;
+	}
+	// asked again within 5 min: from the cache
+	EXPECT_EQ(http("GET", "/api/history").first, 200);
+	EXPECT_EQ(db.selects.load(), 1);
+
+	// none without an InfluxDB, a bad URL is no request
+	plugins.cleanup();
+	conf["web"]["influx"] = "";
+	plugins.load(conf);
+	EXPECT_EQ(http("GET", "/api/history").first, 404);
+	plugins.cleanup();
+	conf["web"]["influx"] = "ftp://x";
+	plugins.load(conf);
+	EXPECT_EQ(http("GET", "/api/history").first, 500);
+	// an InfluxDB that does not answer
+	plugins.cleanup();
+	conf["web"]["influx"] = "http://127.0.0.1:1";
+	plugins.load(conf);
+	EXPECT_EQ(http("GET", "/api/history").first, 502);
+	plugins.cleanup();
+}
+
 TEST_F(PluginsTest, InfluxWrite)
 {
 	if (!std::filesystem::exists(exec_path() / "libinflux.so"))
@@ -4013,7 +4086,7 @@ TEST_F(PluginsTest, InfluxWrite)
 	ASSERT_TRUE(db.start());
 
 	plugins.load(json{ { "influx", { { "url", "http://127.0.0.1:" + std::to_string(FakeInflux::PORT) },
-		{ "interval", 1 }, { "skip", { "input" } } } } });
+		{ "interval", 1 }, { "kinds", json::array() }, { "skip", { "input" } } } } });
 	logger.set_event_sink([](const std::string& line, bool logged) { plugins.event_push(line, logged); });
 	LogLevel lvl = logger.get_level();
 	// the plugins get the events also when the log does not show them
@@ -4055,5 +4128,177 @@ TEST_F(PluginsTest, InfluxWrite)
 	char buf[512] = {};
 	ASSERT_GT(plugins.file_read("status/influx", buf, sizeof(buf) - 1), 0);
 	EXPECT_NE(std::string(buf).find("sent 5 waiting 0 dropped 0"), std::string::npos) << buf;
+	plugins.cleanup();
+
+	// the defaults: the power and the temperatures only
+	{
+		std::lock_guard<std::mutex> lk(db.m);
+		db.writes.clear();
+	}
+	plugins.load(json{ { "influx", { { "url", "http://127.0.0.1:" + std::to_string(FakeInflux::PORT) },
+		{ "interval", 1 } } } });
+	logger.set_event_sink([](const std::string& line, bool logged) { plugins.event_push(line, logged); });
+	logger.set_level(LogLevel::NONE);
+	logger.event("output role=light room=wohnzimmer name=Bild dev=x pin=0 on=1");
+	logger.event("power hour=13 wh=420 total=100");
+	logger.event("temp dev=Bad val=21.5");
+	logger.set_level(lvl);
+	plugins.events_deliver();
+	for (int i = 0; i < 100 && (w = db.got()).find("temp") == std::string::npos; i++)
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	logger.set_event_sink(nullptr);
+	EXPECT_NE(w.find("power hour=13,wh=420,total=100 "), std::string::npos) << w;
+	EXPECT_NE(w.find("temp,dev=Bad val=21.5 "), std::string::npos) << w;
+	EXPECT_EQ(w.find("output"), std::string::npos) << w;
+	plugins.cleanup();
+}
+
+/* loads.js: the devices from the meter impulses alone. A simulated
+   night and morning: a base of 90 W, the fridge (+70 W, 10 min) five
+   times, the kettle, the dishwasher (two heating phases with its pump
+   between) and a device of 700 W no pattern knows */
+TEST_F(PluginsTest, LoadsScript)
+{
+	if (!jsengine_available())
+		GTEST_SKIP() << "built without quickjs";
+	std::string script = (std::filesystem::current_path() / "plugin/loads.js").string();
+	plugins.load(json{ { "jsengine", { { "scripts", json::array({ { { "path", script } } }) } } } });
+	plugins.action(ACT_INITIALIZED);
+	plugins.action(ACT_READY);
+	std::vector<std::string> events;
+	std::mutex em;
+	logger.set_event_sink([&](const std::string& line, bool logged) {
+		std::lock_guard<std::mutex> lk(em);
+		if (logged)
+			events.push_back(line);
+	});
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::NONE);
+
+	auto at = [](int day, int h, int m) {
+		std::tm tm{};
+		tm.tm_year = 2026 - 1900;
+		tm.tm_mon = 11;
+		tm.tm_mday = day;
+		tm.tm_hour = h;
+		tm.tm_min = m;
+		tm.tm_isdst = -1;
+		return (int64_t)std::mktime(&tm);
+	};
+	struct On { int64_t from, to; double w; };
+	std::vector<On> on = {
+		{ at(20, 6, 10), at(20, 6, 20), 70 }, { at(20, 6, 40), at(20, 6, 50), 70 },
+		{ at(20, 7, 20), at(20, 7, 30), 70 }, { at(20, 10, 40), at(20, 10, 50), 70 },
+		{ at(20, 11, 10), at(20, 11, 20), 70 },
+		{ at(20, 7, 0), at(20, 7, 3), 2000 },					// kettle
+		{ at(20, 8, 0), at(20, 8, 15), 2000 },					// dishwasher
+		{ at(20, 8, 15), at(20, 8, 50), 200 },
+		{ at(20, 8, 50), at(20, 9, 5), 2000 },
+		{ at(20, 9, 40), at(20, 10, 0), 700 },					// unknown
+	};
+	double wh = 0;
+	long total = 1000000;
+	// in steps of 0.1 s, as the meter's impulses come at any time
+	auto simulate = [&](int64_t from, int64_t to) {
+	for (int64_t ds = from * 10; ds < to * 10; ds++) {
+		int64_t t = ds / 10;
+		double w = 90;
+		for (const auto& o : on)
+			if (t >= o.from && t < o.to)
+				w += o.w;
+		wh += w / 36000;
+		if (wh >= 2) {
+			wh -= 2;
+			total += 2;
+			json d{ { "line", "meter dev=control w=0 total=" + std::to_string(total) },
+				// read up to 150 ms late or early, as the alarm handling does
+				{ "kind", "meter" }, { "ts", ds * 100 + (total * 7919 % 301) - 150 }, { "logged", false } };
+			plugins.action(ACT_EVENT, 0, &d);
+		}
+		if (ds % 6000 == 0)
+			plugins.events_deliver();
+	}
+	};
+	simulate(at(19, 23, 40), at(20, 8, 30));
+	// between the dishwasher's heating phases: told as running
+	char wb[4096] = {};
+	ASSERT_GT(plugins.file_read("web/loads", wb, sizeof(wb) - 1), 0);
+	EXPECT_NE(std::string(wb).find("dishwasher?"), std::string::npos) << wb;
+	simulate(at(20, 8, 30), at(20, 8, 55));
+	std::memset(wb, 0, sizeof(wb));
+	ASSERT_GT(plugins.file_read("web/loads", wb, sizeof(wb) - 1), 0);
+	EXPECT_NE(std::string(wb).find("dishwasher, 2nd heating"), std::string::npos) << wb;
+	simulate(at(20, 8, 55), at(20, 11, 40));
+
+	// naming the unknown run learns it: the next such run is told by name
+	char lb[1024] = {};
+	EXPECT_EQ(plugins.file_write("loads/label", "foo bar baz", 11), -EINVAL);
+	EXPECT_EQ(plugins.file_write("loads/label", "hairdryer", 9), 9);
+	ASSERT_GT(plugins.file_read("loads/label", lb, sizeof(lb) - 1), 0);
+	EXPECT_NE(std::string(lb).find("hairdryer: "), std::string::npos) << lb;
+	on.push_back({ at(20, 12, 0), at(20, 12, 15), 700 });
+	simulate(at(20, 11, 40), at(20, 12, 40));
+	// forgetting an own device
+	EXPECT_EQ(plugins.file_write("loads/label", "-nothing", 8), -EINVAL);
+	EXPECT_EQ(plugins.file_write("loads/label", "-hairdryer", 10), 10);
+	std::memset(lb, 0, sizeof(lb));
+	ASSERT_GT(plugins.file_read("loads/label", lb, sizeof(lb) - 1), 0);
+	EXPECT_EQ(std::string(lb).find("hairdryer: "), std::string::npos) << lb;
+
+	// the oven: heats up for 12 min, then switches on and off; neither a
+	// dishwasher nor kettles
+	on.push_back({ at(20, 13, 0), at(20, 13, 12), 2500 });
+	for (int64_t t = at(20, 13, 12); t < at(20, 13, 45); t += 120)
+		on.push_back({ t, t + 50, 2500 });
+	simulate(at(20, 12, 40), at(20, 13, 30));
+	std::memset(wb, 0, sizeof(wb));
+	ASSERT_GT(plugins.file_read("web/loads", wb, sizeof(wb) - 1), 0);
+	EXPECT_NE(std::string(wb).find("oven"), std::string::npos) << wb;
+	EXPECT_EQ(std::string(wb).find("▶ dishwasher"), std::string::npos) << wb;
+	simulate(at(20, 13, 30), at(20, 14, 20));
+	// a label by a time near the start; an error is told on reading
+	EXPECT_EQ(plugins.file_write("loads/label", "ofen 11:00", 10), -EINVAL);
+	std::memset(lb, 0, sizeof(lb));
+	ASSERT_GT(plugins.file_read("loads/label", lb, sizeof(lb) - 1), 0);
+	EXPECT_NE(std::string(lb).find("no run started within 5 min of 11:00"), std::string::npos) << lb;
+	EXPECT_EQ(plugins.file_write("loads/label", "Ofen 13:02", 10), 10);
+	logger.set_level(lvl);
+	logger.set_event_sink(nullptr);
+
+	std::string all;
+	for (const auto& e : events)
+		all += e + "\n";
+	auto count = [&](const std::string& s) {
+		size_t n = 0;
+		for (size_t p = all.find(s); p != std::string::npos; p = all.find(s, p + 1))
+			n++;
+		return n;
+	};
+	EXPECT_EQ(count("load name=kettle start=07:0"), 1u) << all;
+	EXPECT_EQ(count("load name=dishwasher start=08:0"), 1u) << all;
+	EXPECT_NE(all.find(" phases=2"), std::string::npos) << all;
+	EXPECT_EQ(count("load name=unknown start=09:4"), 1u) << all;
+	EXPECT_EQ(count("load label=hairdryer start=09:4"), 1u) << all;
+	EXPECT_EQ(count("load name=hairdryer start=12:0"), 1u) << all;
+	EXPECT_EQ(count("load name=oven start=13:0"), 1u) << all;
+	EXPECT_EQ(count("load label=ofen start=13:0"), 1u) << all;
+	EXPECT_EQ(count("load name=kettle"), 1u) << all;
+	EXPECT_EQ(count("load name=dishwasher"), 1u) << all;
+	EXPECT_EQ(count("load name=unknown start=12:"), 0u) << all;
+	EXPECT_EQ(count("load name=heater"), 0u) << all;
+	EXPECT_EQ(count("loads day=2026-12-19 "), 1u) << all;
+	// the kettle's power
+	size_t k = all.find("load name=kettle");
+	ASSERT_NE(k, std::string::npos);
+	int kw = std::atoi(all.c_str() + all.find(" w=", k) + 3);
+	EXPECT_NEAR(kw, 2000, 200) << all;
+
+	char buf[4096] = {};
+	ASSERT_GT(plugins.file_read("status/loads", buf, sizeof(buf) - 1), 0);
+	std::string st = buf;
+	size_t b = st.find(", base ");
+	ASSERT_NE(b, std::string::npos) << st;
+	EXPECT_NEAR(std::atoi(st.c_str() + b + 7), 90, 5) << st;
+	EXPECT_NE(st.find("fridge 5x"), std::string::npos) << st;
 	plugins.cleanup();
 }

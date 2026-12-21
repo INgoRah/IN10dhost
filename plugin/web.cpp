@@ -72,6 +72,9 @@
  *         system logs, to anyone who may open the page)
  *   reports  "/opt/lib/in10dfs/reports", where the daily reports are
  *   journalctl  "journalctl", the program that reads the journal
+ *   influx  "http://localhost:8086", the InfluxDB (1.x) the sparklines
+ *         of the last 24 h come from (see the influx plugin), "" none
+ *   influx_db  "in10d", its database
  *
  * Anyone who reaches the port can switch: keep it in the LAN, set auth.
  * With cert and key the port speaks HTTPS only (OpenSSL, when built
@@ -85,6 +88,7 @@
  */
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -272,6 +276,102 @@ void conn_close(Conn& c)
 	}
 }
 
+/* --- a small HTTP client, for the InfluxDB on the board --- */
+
+// host and port of "http://host[:port]"; false for anything else
+bool http_url(const std::string& url, std::string& host, std::string& port)
+{
+	const std::string pre = "http://";
+	if (url.rfind(pre, 0) != 0)
+		return false;
+	std::string hp = url.substr(pre.size());
+	while (!hp.empty() && hp.back() == '/')
+		hp.pop_back();
+	if (hp.empty() || hp.find_first_of("/@[]?# ") != std::string::npos)
+		return false;
+	size_t c = hp.rfind(':');
+	host = hp.substr(0, c);
+	port = c == std::string::npos ? "80" : hp.substr(c + 1);
+	if (host.empty() || port.empty() || port.size() > 5
+		|| port.find_first_not_of("0123456789") != std::string::npos)
+		return false;
+	return true;
+}
+
+std::string url_encode(const std::string& s)
+{
+	std::string out;
+	for (unsigned char ch : s) {
+		if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+			out += (char)ch;
+		else
+			out += std::format("%{:02X}", ch);
+	}
+	return out;
+}
+
+// GET of target; the HTTP status, -1 when there was no answer
+int http_get(const std::string& host, const std::string& port, const std::string& target,
+	int timeout_ms, std::string& body)
+{
+	auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	auto left = [&] {
+		auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()).count();
+		return ms > 0 ? (int)ms : 0;
+	};
+	addrinfo hints{}, *res = nullptr;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res)
+		return -1;
+	int fd = -1;
+	for (addrinfo* a = res; a && fd < 0; a = a->ai_next) {
+		fd = ::socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, a->ai_protocol);
+		if (fd < 0)
+			continue;
+		int err = 0;
+		socklen_t l = sizeof(err);
+		pollfd p{ fd, POLLOUT, 0 };
+		if ((::connect(fd, a->ai_addr, a->ai_addrlen) != 0 && errno != EINPROGRESS)
+			|| ::poll(&p, 1, left()) != 1
+			|| getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l) != 0 || err) {
+			::close(fd);
+			fd = -1;
+		}
+	}
+	freeaddrinfo(res);
+	if (fd < 0)
+		return -1;
+	std::string req = "GET " + target + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
+	size_t sent = 0;
+	while (sent < req.size()) {
+		pollfd p{ fd, POLLOUT, 0 };
+		if (::poll(&p, 1, left()) != 1)
+			break;
+		ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+		if (n <= 0)
+			break;
+		sent += (size_t)n;
+	}
+	std::string in;
+	if (sent == req.size())
+		for (;;) {
+			pollfd p{ fd, POLLIN, 0 };
+			if (::poll(&p, 1, left()) != 1)
+				break;
+			char buf[8192];
+			ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+			if (n <= 0 || in.size() > 4 * 1024 * 1024)
+				break;
+			in.append(buf, (size_t)n);
+		}
+	::close(fd);
+	size_t he = in.find("\r\n\r\n");
+	if (in.rfind("HTTP/1.", 0) != 0 || in.size() < 12 || he == std::string::npos)
+		return -1;
+	body = in.substr(he + 4);
+	return std::atoi(in.c_str() + 9);
+}
+
 struct Request {
 	std::string method;
 	std::string path;
@@ -293,6 +393,9 @@ struct Config {
 	std::string journalctl = "journalctl";
 	// the Settings tab: "rw", "ro" or "off"
 	std::string settings = "rw";
+	// the sparklines' InfluxDB, none when empty
+	std::string influx = "http://localhost:8086";
+	std::string influx_db = "in10d";
 
 	bool operator==(const Config&) const = default;
 };
@@ -320,6 +423,9 @@ private:
 	// written to wake the worker, see stop_server()
 	int wake[2] = { -1, -1 };
 	std::vector<Conn> event_clients;
+	// the last /api/history answer, asked again after HISTORY_CACHE_S
+	std::string hist_body, hist_key;
+	std::chrono::steady_clock::time_point hist_at{}, hist_fail_at{};
 	std::string last_state;
 	// the last good reading of each sensor: a poll in progress drops
 	// temp_ok for a moment, the page must not blink
@@ -413,7 +519,10 @@ private:
 		json meters = json::array();
 		for (const auto& m : devices->meters())
 			meters.push_back({ { "rom", m.rom }, { "name", m.name },
-				{ "power", m.seen ? json(m.power) : json(nullptr) }, { "total", m.total } });
+				{ "power", m.seen ? json(m.power) : json(nullptr) }, { "total", m.total },
+				{ "today", m.today >= 0 ? json(m.today) : json(nullptr) }, { "today_partial", m.today_partial },
+				{ "yesterday", m.yesterday >= 0 ? json(m.yesterday) : json(nullptr) },
+				{ "yesterday_partial", m.yesterday_partial } });
 
 		json state{ { "rooms", out }, { "meters", meters } };
 		std::lock_guard<std::mutex> lk(wx_mtx);
@@ -421,6 +530,103 @@ private:
 		state["panels"] = panels;
 		state["heating"] = heating;
 		return state;
+	}
+
+	/* --- the sparklines: the last 24 h from InfluxDB --- */
+
+	static constexpr int64_t HIST_STEP_MS = 30 * 60 * 1000;
+	static constexpr int HIST_N = 48;
+	static constexpr int HISTORY_CACHE_S = 300;
+
+	/* {"from", "step", "power": [W per step], "temps": {"<sensor>": [°C]}},
+	   null where nothing is known; the last step is the running one */
+	std::string get_history(const Config& c)
+	{
+		if (c.influx.empty())
+			return error(404, "Not Found");
+		auto now = std::chrono::steady_clock::now();
+		std::string key = c.influx + "\n" + c.influx_db;
+		if (key == hist_key && !hist_body.empty() && now - hist_at < std::chrono::seconds(HISTORY_CACHE_S))
+			return response(200, "OK", "application/json", hist_body);
+		// not asked again for a minute after it failed: the page waits
+		if (hist_fail_at != std::chrono::steady_clock::time_point{} && now - hist_fail_at < std::chrono::seconds(60))
+			return error(502, "Bad Gateway");
+		std::string host, port, body;
+		if (!http_url(c.influx, host, port))
+			return error(500, "Internal Server Error");
+		// the energy between the last impulses of two steps, the mean
+		// temperature per step and sensor
+		const std::string q = "SELECT non_negative_difference(last(\"total\")) FROM \"meter\" "
+			"WHERE time > now() - 1470m GROUP BY time(30m); "
+			"SELECT mean(\"val\") FROM \"temp\" WHERE time > now() - 24h GROUP BY time(30m), \"dev\" fill(previous)";
+		int st = http_get(host, port, "/query?db=" + url_encode(c.influx_db) + "&epoch=ms&q=" + url_encode(q),
+			3000, body);
+		json r = st == 200 ? json::parse(body, nullptr, false) : json();
+		if (!r.is_object() || !r.contains("results") || !r["results"].is_array()) {
+			logger->warn(std::format("web: no history from {}: {}", c.influx,
+				st < 0 ? std::string("no answer") : std::format("HTTP {}", st)));
+			hist_fail_at = now;
+			return error(502, "Bad Gateway");
+		}
+		int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count();
+		int64_t from = now_ms / HIST_STEP_MS * HIST_STEP_MS - (HIST_N - 1) * HIST_STEP_MS;
+		json power = json::array(), temps = json::object();
+		for (int i = 0; i < HIST_N; i++)
+			power.push_back(nullptr);
+		auto slot = [&](const json& v) {
+			if (!v.is_array() || v.size() < 2 || !v[0].is_number() || !v[1].is_number())
+				return -1;
+			int64_t t = v[0].get<int64_t>();
+			if (t < from)
+				return -1;
+			int64_t i = (t - from) / HIST_STEP_MS;
+			return i < HIST_N ? (int)i : -1;
+		};
+		for (const auto& res : r["results"]) {
+			if (!res.is_object() || !res.contains("series") || !res["series"].is_array())
+				continue;
+			int sid = res.contains("statement_id") && res["statement_id"].is_number() ? res["statement_id"].get<int>() : -1;
+			for (const auto& s : res["series"]) {
+				if (!s.is_object() || !s.contains("values") || !s["values"].is_array())
+					continue;
+				if (sid == 0) {
+					for (const auto& v : s["values"]) {
+						int i = slot(v);
+						if (i < 0)
+							continue;
+						double wh = v[1].get<double>();
+						int64_t span = HIST_STEP_MS;
+						// the running step: as long as it is yet
+						if (i == HIST_N - 1)
+							span = now_ms - v[0].get<int64_t>();
+						if (span >= 5 * 60 * 1000)
+							power[i] = std::lround(wh * 3600000.0 / (double)span);
+					}
+				} else if (sid == 1) {
+					std::string dev;
+					if (s.contains("tags") && s["tags"].is_object() && s["tags"].contains("dev")
+						&& s["tags"]["dev"].is_string())
+						dev = s["tags"]["dev"].get<std::string>();
+					if (dev.empty())
+						continue;
+					json a = json::array();
+					for (int i = 0; i < HIST_N; i++)
+						a.push_back(nullptr);
+					for (const auto& v : s["values"]) {
+						int i = slot(v);
+						if (i >= 0)
+							a[i] = std::round(v[1].get<double>() * 10) / 10;
+					}
+					temps[dev] = std::move(a);
+				}
+			}
+		}
+		hist_body = json{ { "from", from }, { "step", HIST_STEP_MS }, { "power", power }, { "temps", temps } }.dump();
+		hist_key = key;
+		hist_at = now;
+		hist_fail_at = {};
+		return response(200, "OK", "application/json", hist_body);
 	}
 
 	/* --- requests --- */
@@ -822,6 +1028,8 @@ private:
 		} else if (req.method == "POST" && req.path == "/api/file") {
 			json j = json::parse(req.body, nullptr, false);
 			out = j.is_object() ? set_file(j) : error(400, "Bad Request");
+		} else if (req.method == "GET" && req.path == "/api/history") {
+			out = get_history(c);
 		} else if (req.method == "GET" && (req.path == "/api/logs" || req.path.rfind("/api/logs/", 0) == 0)) {
 			out = c.logs ? serve_log(c, req.path) : error(404, "Not Found");
 		} else if (req.method == "GET" && req.path.rfind("/api/", 0) != 0) {
@@ -1250,6 +1458,9 @@ public:
 			{ "journalctl", fixed("journalctl", "string", "the journalctl to run for the Logs tab") },
 			{ "settings", { { "default", "rw" }, { "type", "string" }, { "enum", { "rw", "ro", "off" } }, { "web", false },
 				{ "doc", "the Settings tab: rw edit, ro show only, off none" } } },
+			{ "influx", { { "default", "http://localhost:8086" }, { "type", "string" },
+				{ "doc", "the InfluxDB (http://host:port) of the sparklines, none when empty" } } },
+			{ "influx_db", { { "default", "in10d" }, { "type", "string" }, { "doc", "its database" } } },
 		};
 	}
 
@@ -1262,7 +1473,7 @@ public:
 			{ "cert", cfg.cert }, { "key", cfg.key },
 			{ "http_port", cfg.http_port }, { "ca", cfg.ca },
 			{ "logs", cfg.logs }, { "reports", cfg.reports }, { "journalctl", cfg.journalctl },
-			{ "settings", cfg.settings } };
+			{ "settings", cfg.settings }, { "influx", cfg.influx }, { "influx_db", cfg.influx_db } };
 	}
 
 	void config_set(const json& j) override
@@ -1282,6 +1493,8 @@ public:
 			get(j, "reports", c.reports);
 			get(j, "journalctl", c.journalctl);
 			get(j, "settings", c.settings);
+			get(j, "influx", c.influx);
+			get(j, "influx_db", c.influx_db);
 		}
 		if (c.settings != "rw" && c.settings != "ro" && c.settings != "off")
 			c.settings = "rw";

@@ -301,6 +301,33 @@ band is off - the box is asked
   and the web card show the next run, the last and what was skipped
   (events `presence run=...`, `presence skip=<time> reason=...`)
 
+- [loads.js](loads.js): which devices draw power, from the house meter's
+  impulses alone (the `meter` data points, see `ACT_EVENT`). The time
+  between two impulses (2 Wh each) is the power; steps up and matching
+  steps down are runs of one device, told by power and length: the
+  kettle (1.5-3.2 kW, 1-7 min), the dishwasher (two heating phases of
+  1.5-3.5 kW, 7-40 min each, 15-120 min apart), the washing machine (one
+  heating phase with short motor runs after it), any other heating
+  phase as `heater`, anything else from `unknown_w` (500 W) up as
+  `unknown`. The oven heats up (about 1.8 kW above the base for 6 min
+  or more) and then switches on and off (option `oven`); its switching
+  is not taken for kettles or a dishwasher, whose two heating phases
+  need a quiet time between them. A run can be named: writing `hairdryer` to `loads/label`
+  names the last unknown run, `hairdryer 07:12` the run started closest
+  to then (within 5 min; reading `loads/label` tells why a name failed);
+  its power and length are kept as an own device (option `devices`,
+  checked first) and told by that name from then on; `-hairdryer`
+  forgets it. The card and `status/loads` also show what runs now,
+  e.g. the dishwasher between its two heating phases. The fridge
+  (40-150 W, 4-45 min) is counted, not told each
+  time; the base load is the lowest 15 min mean of the day. Events
+  `load name=kettle start=07:02 minutes=3 w=2050 wh=102`, at midnight
+  `loads day=... base=85 wh=4612 fridge=31 fridge_min=420`; files
+  `status/loads` and `web/loads` (a card on the Devices tab). The
+  limits per device can be changed with `patterns`, e.g.
+  `{"kettle": {"min_w": 1800}}`. Devices switching in the same minute
+  blur into one step, and the fridge only shows while little else
+  changes, mostly at night.
 - [heating.js](heating.js): the heating per room, offline. Each room
   has a sensor, its relays and a profile of temperatures for workdays
   and for weekends (public holidays of `holiday_state` and `days_off`
@@ -719,6 +746,24 @@ so it is readable by anyone who may open the page: set `auth`, or
 "web": { "logs": true, "reports": "/var/lib/in10dfs/reports", "journalctl": "journalctl" }
 ```
 
+### Sparklines
+
+The Power card and the temperatures show the last 24 h as small lines
+(hover: min-max). They come from the InfluxDB of the [influx](#influx)
+plugin, so only what it stores (by default the power and the
+temperatures) and only once it has stored it:
+
+| Request | Answer |
+|---|---|
+| `GET /api/history` | `{"from": ms, "step": 1800000, "power": [W x 48], "temps": {"<sensor>": [°C x 48]}}`, `null` where nothing is known; the last step is the running one. 404 without `influx`, 502 when the InfluxDB does not answer (not asked again for a minute) |
+
+The answer is kept for 5 min, the page asks every 5 min.
+
+```json
+"web": { "influx": "http://localhost:8086", "influx_db": "in10d" }
+```
+`"influx": ""` switches them off. Only plain `http://host:port`.
+
 ### HTTPS
 
 With `cert` and `key` (PEM files) the port speaks HTTPS only. If they
@@ -768,7 +813,7 @@ The API, for anything else that wants it:
 
 | request | |
 |---|---|
-| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}, "panels": [{"id", "title", "order", "rows"}], "heating": {...}}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js, `heating` is `heating/state` of heating.js (null without) |
+| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total", "today", "today_partial", "yesterday", "yesterday_partial"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}, "panels": [{"id", "title", "order", "rows"}], "heating": {...}}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `today` (up to now) and `yesterday` in Wh (null if unknown, `_partial` if in10dfs did not count all of the day), `weather` is null without weather.js, `heating` is `heating/state` of heating.js (null without) |
 | `GET /api/events` | the same as server-sent events, on every change |
 | `POST /api/pin` | `{"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}`, outputs with a role only; a PWM output also `{"rom": ..., "pin": 3, "level": 40}` (0..100) |
 | `POST /api/role` | `{"role": "light", "on": false}`, every output of that role |
@@ -890,7 +935,7 @@ other value is a field, a number as a number, anything else as a string
 | `user`, `password` | empty | with authentication only |
 | `interval` | 10 s | between two writes |
 | `max_buffer` | 20000 | lines kept while it can't write; older ones are dropped |
-| `kinds` | `[]` | only these kinds, e.g. `["temp", "meter"]`; all when empty |
+| `kinds` | `["meter", "power", "temp", "load", "loads"]` | only these kinds: the power at each impulse, per hour and per day, the temperatures and the devices of loads.js. Add e.g. `"heating"`, `"output"`, `"window"`, `"weather"` for the other dashboard panels; `[]` writes all |
 | `skip` | `[]` | kinds left out, e.g. `["input"]` |
 | `points` | true | the data points too (meter), not only the logged events |
 | `tags` | room, dev, name, role, pin, rom, reason, via, by, why, user, device, press, shadow, phase | the keys written as tags |

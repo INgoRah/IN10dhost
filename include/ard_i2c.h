@@ -1,3 +1,4 @@
+#include <ctime>
 #include <stdint.h>
 #ifdef TESTING
 #include "../test/friends.h"
@@ -27,6 +28,9 @@ class Ard_i2c : public OwDev{
 		int last_hour_wh = -1, last_day_wh = -1;
 		// the running hour/day began before in10dfs ran: less counted
 		bool hour_partial = false, day_partial = false;
+		// the day of last_day_wh, and whether it was counted in part
+		std::string last_day_key;
+		bool last_day_partial = false;
 		// energy_tick() ran since the start
 		bool ticked = false;
 		// when the config was saved last (in10dfs stopped), 0 unknown
@@ -54,6 +58,11 @@ class Ard_i2c : public OwDev{
 		   capped by the time since the last one: without a new impulse
 		   (2 Wh) the power cannot have been higher than that. */
 		bool meter_get(int& w, int& total) const;
+		/* Wh of today up to now and of yesterday, -1 when not known
+		   (no day started yet, yesterday not counted to its end); the
+		   flags tell a day in10dfs did not run all of. now: for tests. */
+		void meter_days(int& today, bool& today_partial, int& yesterday, bool& yesterday_partial,
+			std::time_t now = 0) const;
 	private:
 		int r_pow_total(char* buf, size_t size, bool uncached, int idx);
 		int r_last_hour(char* buf, size_t size, bool uncached, int idx);

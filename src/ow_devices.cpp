@@ -658,6 +658,7 @@ std::vector<MeterInfo> OwDevices::meters()
 			m.rom = d->rom;
 			m.name = d->display_name();
 			m.seen = d->meter_get(m.power, m.total);
+			d->meter_days(m.today, m.today_partial, m.yesterday, m.yesterday_partial);
 			out.push_back(std::move(m));
 		}
 	}
