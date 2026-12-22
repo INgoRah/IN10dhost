@@ -408,7 +408,14 @@ void ds1820::window_check(float t, int h, HrClock::time_point now)
 		bool cand = false;
 		if (top) {
 			float drop = top->temp - t;
-			double mins = std::max(1.0, std::chrono::duration<double>(now - top->t).count() / 60);
+			// how fast it falls: since the last reading still near the
+			// highest, where the fall began. With a slow poll the highest
+			// can be minutes older than that.
+			auto from = top->t;
+			for (const auto& s : win_hist)
+				if (s.t > from && now - s.t <= seconds(window_span) && s.temp >= top->temp - 0.1f)
+					from = s.t;
+			double mins = std::max(1.0, std::chrono::duration<double>(now - from).count() / 60);
 			bool hum_drop = h >= 0 && top->hum >= 0 && top->hum - h >= window_hum;
 			float need = hum_drop ? window_drop * 2 / 3 : window_drop;
 			cand = drop >= need && drop / mins >= DS1820_WINDOW_RATE;

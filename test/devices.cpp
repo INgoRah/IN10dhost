@@ -931,6 +931,31 @@ TEST_F(DevTest, Ds1820Window)
 	EXPECT_EQ(at(hm(18, 41, 11), 20.375f, 42), "");
 	EXPECT_EQ(at(hm(19, 29, 11), 21.0625f, 45), "");
 
+	// the office, polled every 6 min: the highest is 8 min old when the
+	// fall shows, it began with the next reading (2026-12-21 17:23)
+	ds1820 office("28.0500FAFF6677C6");
+	office.name = "Büro";
+	office.room = "buero";
+	auto off = [&](int secs, float temp, int hum) {
+		testing::internal::CaptureStdout();
+		office.window_check(temp, hum, t0 + std::chrono::seconds(secs));
+		return testing::internal::GetCapturedStdout();
+	};
+	std::string o;
+	o += off(hm(17, 15, 18), 20.6875f, 62);
+	o += off(hm(17, 17, 52), 20.75f, 61);
+	o += off(hm(17, 23, 22), 20.6875f, 55);
+	o += off(hm(17, 23, 52), 20.625f, 55);
+	o += off(hm(17, 24, 13), 20.5625f, 54);
+	o += off(hm(17, 24, 33), 20.5f, 53);
+	o += off(hm(17, 25, 4), 20.4375f, 53);
+	o += off(hm(17, 25, 24), 20.375f, 52);
+	EXPECT_EQ(o, "");
+	EXPECT_EQ(off(hm(17, 25, 55), 20.3125f, 52), "");
+	EXPECT_EQ(off(hm(17, 26, 16), 20.25f, 52),
+		"<5>window room=buero dev=Büro open=1 drop=0.50 hum=61>52\n");
+	EXPECT_TRUE(office.window_get());
+
 	// a heating that is off: slow, 0.3 K an hour
 	int t = hm(20, 0, 0);
 	std::string out;
