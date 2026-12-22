@@ -357,6 +357,10 @@ void SwitchHandler::input_event(union s_adr src) const
 
 	if (!dev || pin < 0 || pin > 7)
 		return;
+	// an output's latch is set by its own switching, which out_changed()
+	// already logs as "output": no press
+	if (dev->pin_is_output(pin))
+		return;
 	PinInfo p = dev->pin_info(pin);
 	logger.event("input" +
 		Logger::kv("role", pin_role_str(p.role)) +

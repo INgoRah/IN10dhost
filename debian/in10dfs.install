@@ -3,5 +3,6 @@ plugin/warnings.js usr/share/doc/in10dfs/scripts/
 plugin/astro.js usr/share/doc/in10dfs/scripts/
 plugin/weather.js usr/share/doc/in10dfs/scripts/
 plugin/heating.js usr/share/doc/in10dfs/scripts/
+plugin/loads.js usr/share/doc/in10dfs/scripts/
 plugin/example.js usr/share/doc/in10dfs/scripts/
 plugin/web-cert.sh usr/share/doc/in10dfs/scripts/

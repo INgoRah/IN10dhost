@@ -257,10 +257,15 @@ forever.
   are away (events `fritzbox user=anna home=1`, `fritzbox home=0`); `fritzbox/devices/list` has every device online,
   watched or not, as `<ip> <mac> <name>` lines. `fritzbox/wlan` is 1
   while the WLAN is on; writing 0 or 1 switches 2.4 and 5 GHz together
-  (option `wlan`, `[1, 2]`), the guest network stays as it is. By
+  (option `wlan`, `[1, 2]`), the guest network stays as it is. The
+bands are switched one after the other, and a band that didn't follow
+is asked up to two more times; the event names each band
+(`fritzbox wlan=1 bands=1:1,2:1 reason=motion`). The web switch only
+shows on with all bands on, otherwise which one is off. By
   itself: a light switched (watched by its state, so also one the
   owSlave switches itself or a PWM one), a motion detector or a button
-  (pin roles light, motion, button) switches it on - the box is asked
+  (pin roles light, motion, button) switches it on, also when only one
+band is off - the box is asked
   first, its WLAN may have gone off since the last poll - and counts as
   someone at home;
   it goes off after `wlan_off_away` minutes (30) with nobody at home
@@ -296,6 +301,33 @@ forever.
   and the web card show the next run, the last and what was skipped
   (events `presence run=...`, `presence skip=<time> reason=...`)
 
+- [loads.js](loads.js): which devices draw power, from the house meter's
+  impulses alone (the `meter` data points, see `ACT_EVENT`). The time
+  between two impulses (2 Wh each) is the power; steps up and matching
+  steps down are runs of one device, told by power and length: the
+  kettle (1.5-3.2 kW, 1-7 min), the dishwasher (two heating phases of
+  1.5-3.5 kW, 7-40 min each, 15-120 min apart), the washing machine (one
+  heating phase with short motor runs after it), any other heating
+  phase as `heater`, anything else from `unknown_w` (500 W) up as
+  `unknown`. The oven heats up (about 1.8 kW above the base for 6 min
+  or more) and then switches on and off (option `oven`); its switching
+  is not taken for kettles or a dishwasher, whose two heating phases
+  need a quiet time between them. A run can be named: writing `hairdryer` to `loads/label`
+  names the last unknown run, `hairdryer 07:12` the run started closest
+  to then (within 5 min; reading `loads/label` tells why a name failed);
+  its power and length are kept as an own device (option `devices`,
+  checked first) and told by that name from then on; `-hairdryer`
+  forgets it. The card and `status/loads` also show what runs now,
+  e.g. the dishwasher between its two heating phases. The fridge
+  (40-150 W, 4-45 min) is counted, not told each
+  time; the base load is the lowest 15 min mean of the day. Events
+  `load name=kettle start=07:02 minutes=3 w=2050 wh=102`, at midnight
+  `loads day=... base=85 wh=4612 fridge=31 fridge_min=420`; files
+  `status/loads` and `web/loads` (a card on the Devices tab). The
+  limits per device can be changed with `patterns`, e.g.
+  `{"kettle": {"min_w": 1800}}`. Devices switching in the same minute
+  blur into one step, and the fridge only shows while little else
+  changes, mostly at night.
 - [heating.js](heating.js): the heating per room, offline. Each room
   has a sensor, its relays and a profile of temperatures for workdays
   and for weekends (public holidays of `holiday_state` and `days_off`
@@ -438,6 +470,7 @@ it. See [example.cpp](example.cpp), which adds `status/example` and
 | `ACT_DEV_CHANGE` | 8 | a device changed state | `data` = `{bus, rom, pio}` |
 | `ACT_DEV_WATCHDOG` | 9 | a ds2408 was reset by its watchdog, its cached outputs, levels, threshold and brightness are already restored | `val` = bus, `data` = `{bus, type, rom, status, brightness, threshold}`, `status` 0x88 for a watchdog, 0x80 for power-on or brown-out |
 | `ACT_DEV_WARN` | 10 | a device had a problem: a bad CRC. Raised next to the log line, after the device is unlocked | `val` = bus, `data` = `{bus, type, rom, kind, msg}`; `kind` is `"crc"` (reading dropped or retried) or `"crc_failed"` (a ds2408 register read failed its CRC on every retry, its cached state is stale) |
+| `ACT_EVENT` | 11 | an event line (`temp dev=Büro val=20.5`, `fritzbox wlan=0 ...`, also those of scripts) or a data point that isn't logged (`meter dev=control w=230 total=...` at each meter impulse); handed on in order with the next second, also when the log level hides events | `data` = `{line, kind, ts, logged}`, `ts` in ms since 1970 when it happened, `logged` false for a point |
 
 A plugin loaded after the start (`touch settings/plugins/<name>`, a
 reload) gets `ACT_INITIALIZED` and `ACT_READY` as far as they were sent
@@ -713,6 +746,24 @@ so it is readable by anyone who may open the page: set `auth`, or
 "web": { "logs": true, "reports": "/var/lib/in10dfs/reports", "journalctl": "journalctl" }
 ```
 
+### Sparklines
+
+The Power card and the temperatures show the last 24 h as small lines
+(hover: min-max). They come from the InfluxDB of the [influx](#influx)
+plugin, so only what it stores (by default the power and the
+temperatures) and only once it has stored it:
+
+| Request | Answer |
+|---|---|
+| `GET /api/history` | `{"from": ms, "step": 1800000, "power": [W x 48], "temps": {"<sensor>": [°C x 48]}}`, `null` where nothing is known; the last step is the running one. 404 without `influx`, 502 when the InfluxDB does not answer (not asked again for a minute) |
+
+The answer is kept for 5 min, the page asks every 5 min.
+
+```json
+"web": { "influx": "http://localhost:8086", "influx_db": "in10d" }
+```
+`"influx": ""` switches them off. Only plain `http://host:port`.
+
 ### HTTPS
 
 With `cert` and `key` (PEM files) the port speaks HTTPS only. If they
@@ -762,7 +813,7 @@ The API, for anything else that wants it:
 
 | request | |
 |---|---|
-| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}, "panels": [{"id", "title", "order", "rows"}], "heating": {...}}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `weather` is null without weather.js, `heating` is `heating/state` of heating.js (null without) |
+| `GET /api/state` | `{"rooms": [{"name", "outputs", "inputs", "temps"}], "meters": [{"rom", "name", "power", "total", "today", "today_partial", "yesterday", "yesterday_partial"}], "weather": {"tmin", "tmax", "temp", "rain", "rain_prob", "sun", "clouds", "fetched"}, "panels": [{"id", "title", "order", "rows"}], "heating": {...}}`; a temp has `hum` (null without), a meter `power` in W (null before the first impulse) and `total` in Wh, `today` (up to now) and `yesterday` in Wh (null if unknown, `_partial` if in10dfs did not count all of the day), `weather` is null without weather.js, `heating` is `heating/state` of heating.js (null without) |
 | `GET /api/events` | the same as server-sent events, on every change |
 | `POST /api/pin` | `{"rom": "29.0701F8FE6677F4", "pin": 2, "on": true}`, outputs with a role only; a PWM output also `{"rom": ..., "pin": 3, "level": 40}` (0..100) |
 | `POST /api/role` | `{"role": "light", "on": false}`, every output of that role |
@@ -853,6 +904,52 @@ discovery. `status/hue` lists the lights with their ids, and how often
 the Echo searched, asked and switched - the place to look when
 discovery finds nothing. Anyone in the LAN can switch the lights this
 way, as with a real bridge.
+
+## influx
+
+Writes every event line and data point (see `ACT_EVENT`) to an
+InfluxDB 1.x, for graphs and dashboards, e.g. Grafana. Each becomes one
+line of the line protocol with the time it happened:
+
+```
+temp,dev=wohnzimmer val=20.75 1734600000000
+output,role=light,room=wohnzimmer,name=Bild,dev=29.0301FCFE667726,pin=0 on=1 1734600001000
+meter,dev=control w=230,total=8684670 1734600002000
+```
+
+The keys in `tags` (room, dev, name, role, pin, ...) become tags; every
+other value is a field, a number as a number, anything else as a string
+(`hum="50>33"`). An event without any `key=value` gets the field `n=1`.
+`meter` is the power at each meter impulse (W), with the meter count
+(Wh) as `total`; the energy per hour is
+`non_negative_difference(last("total"))` grouped by 1h.
+
+```json
+"influx": { "url": "http://localhost:8086", "db": "in10d" }
+```
+
+| option | default | |
+| --- | --- | --- |
+| `url` | `http://localhost:8086` | the InfluxDB, 1.x API |
+| `db` | `in10d` | made with `CREATE DATABASE` when missing |
+| `user`, `password` | empty | with authentication only |
+| `interval` | 10 s | between two writes |
+| `max_buffer` | 20000 | lines kept while it can't write; older ones are dropped |
+| `kinds` | `["meter", "power", "temp", "load", "loads"]` | only these kinds: the power at each impulse, per hour and per day, the temperatures and the devices of loads.js. Add e.g. `"heating"`, `"output"`, `"window"`, `"weather"` for the other dashboard panels; `[]` writes all |
+| `skip` | `[]` | kinds left out, e.g. `["input"]` |
+| `points` | true | the data points too (meter), not only the logged events |
+| `tags` | room, dev, name, role, pin, rom, reason, via, by, why, user, device, press, shadow, phase | the keys written as tags |
+
+While the database can't be reached the lines wait in memory and the
+time between tries grows up to 5 minutes; a batch the database refuses
+as bad (HTTP 400) is dropped, so it can't block the rest.
+`cat /mnt/1wire/status/influx` shows what was sent, what waits and the
+last error. Built only with libcurl.
+
+A starter Grafana dashboard (temperatures, heating targets and relays,
+power, energy per hour, lights, outside, windows) is in the deploy
+repository, `grafana/in10d-dashboard.json`; import it and pick the
+InfluxDB data source.
 
 ## Script options
 

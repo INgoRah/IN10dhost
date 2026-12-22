@@ -441,8 +441,11 @@ private:
 		}
 	}
 
+	static constexpr int RECV_WARN_AFTER = 3;
+
 	void poll_run()
 	{
+		int fails = 0;
 		while (!stop) {
 			std::string tok, chat, base;
 			bool on;
@@ -462,11 +465,16 @@ private:
 			}
 			std::string body, err;
 			long code = get_updates(base, tok, offset, body, err);
+			// failed polls in a row: a single one (a reset, a 502 of the
+			// API) is no warning, three are
 			if (stop)
 				return;
 			json j = code == 200 ? json::parse(body, nullptr, false) : json();
 			if (code == 200 && j.is_object() && j.contains("result") && j["result"].is_array()) {
 				take(j["result"], chat);
+				if (fails >= RECV_WARN_AFTER)
+					logger->info("telegram: receive works again");
+				fails = 0;
 				std::lock_guard<std::mutex> lk(mtx);
 				poll_error.clear();
 				continue;
@@ -481,8 +489,12 @@ private:
 				fresh = poll_error != err;
 				poll_error = err;
 			}
-			if (fresh)
-				logger->warn(std::format("telegram: receive: {}", err));
+			fails++;
+			std::string line = std::format("telegram: receive: {}", err);
+			if (code == 409 || fails == RECV_WARN_AFTER)
+				logger->warn(line + (fails > 1 ? std::format(" ({} times in a row)", fails) : ""));
+			else if (fresh && fails < RECV_WARN_AFTER)
+				logger->info(line);
 			if (nap(std::chrono::seconds(code == 409 ? 30 : 10)))
 				return;
 		}

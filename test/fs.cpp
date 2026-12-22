@@ -1786,6 +1786,18 @@ TEST_F(FsTest, ArduinoEnergy) {
 
 	// a quick restart within the hour: it goes on where it was
 	m->power_total += 40;
+	// today up to now and yesterday, for the web page
+	int today, yest;
+	bool tp, yp;
+	m->meter_days(today, tp, yest, yp, t + 5400 + 30);
+	EXPECT_EQ(today, 40);
+	EXPECT_FALSE(tp);
+	EXPECT_EQ(yest, 130);
+	EXPECT_TRUE(yp);	// counted from 22:30 only
+	// a day later neither is known any more
+	m->meter_days(today, tp, yest, yp, t + 5400 + 2 * 86400);
+	EXPECT_EQ(today, -1);
+	EXPECT_EQ(yest, -1);
 	json j = m->to_json();
 	Ard_i2c r;
 	r.from_json(j);
@@ -1796,6 +1808,9 @@ TEST_F(FsTest, ArduinoEnergy) {
 	r.energy_tick(t + 9000 + 1);
 	EXPECT_EQ(r.last_hour_wh, 50);
 	EXPECT_EQ(r.last_day_wh, 130);
+	// yesterday's value survives the restart with its date
+	r.meter_days(today, tp, yest, yp, t + 9000 + 1);
+	EXPECT_EQ(yest, 130);
 
 	// down for an hour: the hour saved is too old to count, the
 	// running one is partial
@@ -2754,6 +2769,92 @@ TEST_F(FsTest, Ds2408PinNames) {
 	fs_ops.read("/29.0701F8FE6677F4/pin.3/name", buf, sizeof(buf), 0, nullptr);
 	EXPECT_STREQ(buf, "PIO.3");
 	fs_ops.write("/29.0701F8FE6677F4/pin.5/name", "", 0, 0, nullptr);
+}
+
+/* once per device: the pins with func BTN and no role become buttons */
+TEST_F(FsTest, Ds2408AutoRoles) {
+	ow.update_device(1, "29.0701F8FE6677F4");
+	ow.update_data();
+	ds2408* dev = (ds2408*)ow.find(0x290701F8FE6677F4);
+	ASSERT_NE(dev, nullptr);
+	json saved = dev->to_json();
+
+	json j = saved;
+	j.erase("roles_auto");
+	for (int i = 0; i < 8; i++) {
+		j["cfg"][CFG_PIN_ID + i] = CFG_OUT_LOW;
+		j["pins"][i]["role"] = "none";
+	}
+	j["cfg"][CFG_PIN_ID + 1] = 0x10;
+	j["cfg"][CFG_PIN_ID + 2] = 0x10;
+	j["pins"][2]["role"] = "motion";
+	LogLevel lvl = logger.get_level();
+	logger.set_level(LogLevel::NONE);
+	dev->from_json(j);
+	EXPECT_EQ(dev->role(1), PinRole::button);
+	EXPECT_EQ(dev->role(2), PinRole::motion);	// a role set stays
+	EXPECT_EQ(dev->role(0), PinRole::none);		// an output
+	json k = dev->to_json();
+	EXPECT_TRUE(k.value("roles_auto", false));
+
+	// done: a role cleared afterwards stays cleared
+	k["pins"][1]["role"] = "none";
+	dev->from_json(k);
+	EXPECT_EQ(dev->role(1), PinRole::none);
+
+	// an unknown config (never read) waits for a known one
+	j["cfg"] = json::array();
+	for (int i = 0; i < DS2408_CFG_SIZE; i++)
+		j["cfg"].push_back(0xff);
+	dev->from_json(j);
+	EXPECT_EQ(dev->role(1), PinRole::none);
+	EXPECT_FALSE(dev->to_json().value("roles_auto", false));
+	logger.set_level(lvl);
+
+	// back as before, without a run on the restored config
+	saved["roles_auto"] = true;
+	dev->from_json(saved);
+}
+
+/* a pin without a room of its own is in the device's room, not stored */
+TEST_F(FsTest, Ds2408PinRoomFromDevice) {
+	char buf[64] = {};
+
+	ow.update_device(1, "29.0701F8FE6677F4");
+	ow.update_data();
+	ds2408* dev = (ds2408*)ow.find(0x290701F8FE6677F4);
+	ASSERT_NE(dev, nullptr);
+	json saved = dev->to_json();
+	saved["roles_auto"] = true;
+
+	json j = saved;
+	for (int i = 0; i < 8; i++) {
+		j["pins"][i]["role"] = "none";
+		j["pins"][i]["room"] = "";
+	}
+	j["pins"][3]["role"] = "motion";
+	j["pins"][4]["role"] = "light";
+	j["pins"][4]["room"] = "kitchen";
+	j["room"] = "hall";
+	dev->from_json(j);
+
+	EXPECT_EQ(dev->room(3), "hall");
+	EXPECT_EQ(dev->pin_info(3).room, "hall");
+	EXPECT_EQ(dev->room(4), "kitchen");	// its own stays
+	// the pin's file and the saved config keep its own (none)
+	EXPECT_EQ(fs_ops.read("/29.0701F8FE6677F4/pin.3/room", buf, sizeof(buf), 0, nullptr), 0);
+	EXPECT_EQ(dev->to_json()["pins"][3]["room"], "");
+	// a room lists the pins in use only, not the unused ones
+	std::vector<PinInfo> in;
+	dev->room_pins_get(in, "hall");
+	ASSERT_EQ(in.size(), 1u);
+	EXPECT_EQ(in[0].pin, 3);
+	in.clear();
+	dev->room_pins_get(in, "kitchen");
+	ASSERT_EQ(in.size(), 1u);
+	EXPECT_EQ(in[0].pin, 4);
+
+	dev->from_json(saved);
 }
 
 TEST_F(FsTest, Ds2408PinRoleRoom) {

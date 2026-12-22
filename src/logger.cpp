@@ -43,6 +43,28 @@ std::string Logger::kv(const std::string& key, const std::string& val)
 	return s + '"';
 }
 
+void Logger::set_event_sink(EventSink s)
+{
+	std::lock_guard<std::mutex> lk(sink_mtx);
+	sink = std::move(s);
+}
+
+void Logger::to_sink(const std::string& msg, bool logged)
+{
+	EventSink s;
+	{
+		std::lock_guard<std::mutex> lk(sink_mtx);
+		s = sink;
+	}
+	if (s)
+		s(msg, logged);
+}
+
+void Logger::point(const std::string& msg)
+{
+	to_sink(msg, false);
+}
+
 Logger::Recent Logger::warnings() const
 {
 	std::lock_guard<std::mutex> lk(recent_mtx);
@@ -67,6 +89,9 @@ void Logger::log(LogLevel level, const std::string& msg) {
 		r.last = msg;
 		r.when = std::chrono::system_clock::now();
 	}
+	// the plugins get every event, also when the level hides them
+	if (level == LogLevel::EVENT)
+		to_sink(msg, true);
 	if (_level < level) {
 		return; // Skip messages below the current log level
 	}

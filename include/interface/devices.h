@@ -59,6 +59,12 @@ struct MeterInfo {
 	int total = 0;
 	/* an impulse came since the start; power means nothing before */
 	bool seen = false;
+	/* Wh of today up to now and of yesterday, -1 when not known; the
+	   flags: in10dfs did not run all of that day, less was counted */
+	int today = -1;
+	bool today_partial = false;
+	int yesterday = -1;
+	bool yesterday_partial = false;
 };
 
 class IDevices {

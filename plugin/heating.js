@@ -936,13 +936,18 @@ function state_json(ms)
 	out.outside = { now: round(outside_now(ms), 1), min24: next.length ? Math.min(...next) : null,
 		max24: next.length ? Math.max(...next) : null, mean24: round(mean(next), 1),
 		summer: summer, forecast: fc !== null };
+	// the sensors' names, as the sparklines know them
+	let sname = {};
+	for (const t of ow.temps() || [])
+		sname[String(t.rom).toUpperCase()] = t.name;
 	for (const room of Object.keys(rooms())) {
 		const s = state_of(room);
 		const p = profile_at(room, ms);
 		const yday = zones(room, day_type(new Date(ms - 24 * 60 * MIN_MS)));
 		const today = zones(room, type);
 		const b = ropt(room, "boost", {}) || {};
-		out.rooms.push({ name: room, temp: round(s.temp, 2), hum: round(s.hum, 0),
+		out.rooms.push({ name: room, sensor: sname[String(ropt(room, "sensor", "")).toUpperCase()] || null,
+			temp: round(s.temp, 2), hum: round(s.hum, 0),
 			window: s.window, windows: s.windows, target: round(s.target, 2), why: s.state_why || s.why,
 			on: s.on, since: s.since ? clock(s.since) : null,
 			preheat: s.preheat, solar: s.solar, early_off: num(ropt(room, "early_off", 0), 0),

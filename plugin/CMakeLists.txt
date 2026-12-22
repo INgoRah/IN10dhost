@@ -18,8 +18,9 @@ find_package(OpenSSL)
 file(GLOB PLUGIN_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
 if(NOT CURL_FOUND)
-    message(STATUS "libcurl not found, skipping the telegram plugin")
+    message(STATUS "libcurl not found, skipping the telegram and influx plugins")
     list(REMOVE_ITEM PLUGIN_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/telegram.cpp")
+    list(REMOVE_ITEM PLUGIN_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/influx.cpp")
 endif()
 
 # the alexa plugin needs both: HTTPS calls and SHA-256 for its login
@@ -84,7 +85,7 @@ foreach(SOURCE_FILE ${PLUGIN_SOURCES})
         target_link_libraries(${PLUGIN_NAME} PRIVATE OpenSSL::SSL)
     endif()
 
-    if(PLUGIN_NAME STREQUAL "telegram")
+    if(PLUGIN_NAME STREQUAL "telegram" OR PLUGIN_NAME STREQUAL "influx")
         target_link_libraries(${PLUGIN_NAME} PRIVATE CURL::libcurl)
     endif()
 
