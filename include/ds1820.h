@@ -36,7 +36,8 @@
 #define DS1820_EVENT_DELTA 0.2f
 /* Open window: a reading DS1820_WINDOW_DROP K or more below the highest
    of the last DS1820_WINDOW_SPAN_S seconds, falling at least
-   DS1820_WINDOW_RATE K a minute; with a humidity drop of
+   DS1820_WINDOW_RATE K a minute since the last reading near (0.1 K) the
+   highest; with a humidity drop of
    DS1820_WINDOW_HUM % at the same time 2/3 of the drop do. The next
    reading has to agree (no single bad one). Closed again when it rose
    twice in a row after its lowest, or made no new low for

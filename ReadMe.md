@@ -235,7 +235,9 @@ apart. Each sensor watches its readings for that:
 
 - open: a reading `window_drop` K (default 0.6) below the highest of
   the last `window_span` seconds (600), falling at least 0.1 K a
-  minute; with a humidity drop of `window_hum` % (8) at the same time
+  minute since the last reading still near (0.1 K) the highest, where
+  the fall began (with a slow poll the highest itself can be minutes
+  older); with a humidity drop of `window_hum` % (8) at the same time
   2/3 of the drop do. The next reading has to agree, so one bad
   reading does not count.
 - closed: it rose twice in a row after its lowest, or made no new low

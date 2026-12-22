@@ -4097,8 +4097,9 @@ TEST_F(PluginsTest, InfluxWrite)
 	logger.event("window room=wohnzimmer dev=wohnzimmer open=1 hum=50>33");
 	logger.event("input role=button room=hall name=sensed.3 dev=y pin=3 press=short level=1");
 	logger.event("scene tv on");
+	logger.event("heating room=living phase=off minutes=5 reached=-");
 	logger.set_level(lvl);
-	EXPECT_EQ(plugins.events_deliver(), 6u);
+	EXPECT_EQ(plugins.events_deliver(), 7u);
 
 	std::string w;
 	for (int i = 0; i < 100 && (w = db.got()).find("scene") == std::string::npos; i++)
@@ -4116,6 +4117,8 @@ TEST_F(PluginsTest, InfluxWrite)
 	EXPECT_NE(w.find("window,room=wohnzimmer,dev=wohnzimmer open=1,hum=\"50>33\" "), std::string::npos) << w;
 	// without key=value: counted
 	EXPECT_NE(w.find("scene n=1 "), std::string::npos) << w;
+	// "-" is no value: left out, not a string
+	EXPECT_NE(w.find("heating,room=living,phase=off minutes=5 "), std::string::npos) << w;
 	// skipped
 	EXPECT_EQ(w.find("input"), std::string::npos) << w;
 	// the time it happened, ms
@@ -4127,7 +4130,7 @@ TEST_F(PluginsTest, InfluxWrite)
 
 	char buf[512] = {};
 	ASSERT_GT(plugins.file_read("status/influx", buf, sizeof(buf) - 1), 0);
-	EXPECT_NE(std::string(buf).find("sent 5 waiting 0 dropped 0"), std::string::npos) << buf;
+	EXPECT_NE(std::string(buf).find("sent 6 waiting 0 dropped 0"), std::string::npos) << buf;
 	plugins.cleanup();
 
 	// the defaults: the power and the temperatures only
