@@ -618,12 +618,12 @@ private:
 						if (i >= 0)
 							a[i] = std::round(v[1].get<double>() * 10) / 10;
 					}
-					temps[dev] = std::move(a);
+					temps[std::move(dev)] = std::move(a);
 				}
 			}
 		}
 		hist_body = json{ { "from", from }, { "step", HIST_STEP_MS }, { "power", power }, { "temps", temps } }.dump();
-		hist_key = key;
+		hist_key = std::move(key);
 		hist_at = now;
 		hist_fail_at = {};
 		return response(200, "OK", "application/json", hist_body);

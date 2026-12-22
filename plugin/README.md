@@ -314,7 +314,8 @@ band is off - the box is asked
   is not taken for kettles or a dishwasher, whose two heating phases
   need a quiet time between them. A run can be named: writing `hairdryer` to `loads/label`
   names the last unknown run, `hairdryer 07:12` the run started closest
-  to then (within 5 min; reading `loads/label` tells why a name failed);
+  to then (within 5 min; reading `loads/label` tells why a name failed),
+  or a device still on, which is told and learned by that name once off;
   its power and length are kept as an own device (option `devices`,
   checked first) and told by that name from then on; `-hairdryer`
   forgets it. The card and `status/loads` also show what runs now,
@@ -340,14 +341,20 @@ band is off - the box is asked
   while `fritzbox/home` is 0 for `away_after` minutes (30), but only
   within `presence_day` (08:00-22:00) - at night everybody sleeps, and
   the morning warms up as the profile says; `vacation_decrease` (4 K)
-  while `heating/vacation` (or `presence/vacation`) is 1; never below
-  `frost` (12 °C). An open window switches the room off: the
+  while `heating/vacation` (or `presence/vacation`) is 1;
+  `absent_decrease` (3 K) for a room not in use, all day, while
+  `heating/<room>/absent` is set: write `1` (until `0`), minutes
+  (`120`) or a time (`17:30`, the next one), kept over a restart (with
+  vacation or away the larger decrease counts, a boost still heats);
+  never below `frost` (12 °C). An open window switches the room off: the
   sensor's detection, and the room's `windows` - contacts
   `{"rom": "29.0B01F4FE66779B", "pin": 5, "open": 1, "delay": 60}`
   (open at that input level for `delay` seconds, so walking through a
   door does not count; the pin needs a role) or more sensors by ROM;
   event `heating room=... window=1 by=<names>`. `heating/<room>/boost`: write `60` or `90 3` for that
-  many minutes and K more (`boost` option: 2 K, 60 min for a `1`),
+  many minutes and K more (`boost` option: 2 K, 60 min for a `1`):
+  more than the target, or than the room's temperature when the boost
+  began if that is higher (an evening, the target far below),
   `0` ends it. A relay with a `factor` (e.g. 0.8
   for a second radiator of the room) is on that part of each `cycle`
   (10 min) while the room heats. `mode`: `shadow` (default) decides
@@ -358,7 +365,15 @@ band is off - the box is asked
   tab, see [Heating tab](#heating-tab)); events
   `heating room=... on=1 temp=... target=... why=...` and `heating
   room=... target=... why=...` (why: profile, preheat, boost, away,
-  vacation, frost, window, max_on, sensor, mode, summer, solar).
+  absent, vacation, frost, window, recover, max_on, sensor, mode, summer,
+  solar).
+
+  After a window or door was open, `recover` (min, default 30) keeps
+  the heating off for twice as long as it was open, at most that long:
+  the warm floor and walls bring the room back by themselves, and heat
+  started now would arrive when the room is warm again. Not when the
+  room is more than 1 K below the target, nor during a boost; event
+  `heating room=... recover=<minutes>`, 0 turns it off.
 
   With weather.js (`weather/hourly`), the forecast steers it as well -
   for an underfloor heating that reacts in hours, not minutes:
@@ -692,6 +707,7 @@ With [heating.js](heating.js) running, the "Heating" tab shows its
   it is), the next zone and today's profile as a bar over the day;
 - boost buttons (+K for 30 min, 1 h, 2 h; the room's `boost` kelvin)
   and, while one runs, the minutes left and "End boost".
+- "Not in use" / "In use again" per room (`heating/<room>/absent`).
 
 The profiles are set in the options, not on the page. The page writes
 text only to the files the state names in its `controls`, below

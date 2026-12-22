@@ -43,12 +43,22 @@
  *   vacation_decrease*  K less while heating/vacation is 1 (or
  *                presence/vacation of presence.js, with
  *                follow_vacation true, the default); 4
+ *   absent_decrease*  K less while a room is set absent
+ *                (heating/<room>/absent), 3: a room not in use, all day;
+ *                with vacation or away the larger decrease counts
  *   frost*       °C never below, 12 (as long as the relays work)
  *   boost*       { "kelvin": 2, "minutes": 60 }: heating/<room>/boost
- *                heats until target + kelvin is reached, also with
+ *                heats until target + kelvin is reached, or the
+ *                temperature at its start + kelvin if that is more (in
+ *                the evening the target is often far below), also with
  *                control pwm: no forecast, no early_off
  *   window       true: an open window (the sensor's detection, see
  *                ds1820) switches the room off while open
+ *   recover*     30: closed again, no heating for twice as long as it
+ *                was open, at most that many minutes (why recover); the
+ *                air warms again from walls and floor, heat started now
+ *                would come when the room is warm anyway (underfloor).
+ *                Not more than 1 K below the target, nor for a boost
  *   windows      per room, more windows and doors of it: contacts
  *                { "rom": "29.0B01F4FE66779B", "pin": 5, "open": 1,
  *                "delay": 60 } - open while the input's level is
@@ -98,6 +108,10 @@
  *   heating/<room>/boost    write minutes (and K): "60", "90 3"; "1" the
  *                           boost option, "0" ends it; reads the minutes
  *                           left
+ *   heating/<room>/absent   write "1" (until "0"), minutes ("120") or
+ *                           a time ("17:30", the next one): the room is
+ *                           not in use, absent_decrease K less (why
+ *                           absent); reads 1/0. Kept over a restart
  *   heating/vacation        1/0, kept over a restart
  *   heating/mode            on, shadow or off, kept over a restart
  *   heating/state           all of it as JSON, for the Heating tab of
@@ -110,8 +124,8 @@
  * Events: "heating room=wohnzimmer on=1 temp=20.69 target=21.00
  * why=profile" when a relay of the room goes on or off (shadow=1 in
  * shadow mode), "heating room=... target=21.50 why=..." when the
- * target changes. why: profile, preheat, boost, away, vacation, frost,
- * window, max_on, sensor, mode, summer, solar.
+ * target changes. why: profile, preheat, boost, away, absent, vacation, frost,
+ * window, recover, max_on, sensor, mode, summer, solar.
  *
  * Learning data, from the first relay of a room as it really is (also
  * in shadow mode, when another control drives it):
@@ -166,12 +180,15 @@ var OPTIONS = {
 	vacation_decrease: { default: 4, type: "number", min: 0, unit: "K", doc: "less on vacation" },
 	follow_vacation: { default: true, type: "bool", doc: "presence/vacation of presence.js counts as well" },
 	vacation: { default: false, type: "bool", doc: "on vacation (heating/vacation)" },
+	absent_decrease: { default: 3, type: "number", min: 0, unit: "K", doc: "less while a room is set absent (not in use)" },
+	absent: { default: {}, type: "json", web: false, doc: "rooms set absent: room -> until (ms, 0: until ended); set by heating/<room>/absent" },
 	frost: { default: 12, type: "number", unit: "°C", doc: "never below" },
 	boost: {
-		kelvin: { default: 2, type: "number", min: 0, max: 10, unit: "K", doc: "more for a boost" },
+		kelvin: { default: 2, type: "number", min: 0, max: 10, unit: "K", doc: "more for a boost: above the target, or above the temperature at its start if that is higher" },
 		minutes: { default: 60, type: "number", min: 1, unit: "min", doc: "a boost of 1 lasts that long" },
 	},
 	window: { default: true, type: "bool", doc: "an open window or door switches the room off" },
+	recover: { default: 30, type: "number", min: 0, max: 240, unit: "min", doc: "after a window or door was open: no heating for twice as long as it was open, at most that long (the air warms again from the walls and the floor); not when more than 1 K below the target" },
 	cycle: { default: 10, type: "number", min: 2, unit: "min", doc: "the cycle of a relay with a factor" },
 };
 
@@ -181,6 +198,8 @@ const MIN_MS = 60 * 1000;
 /* room -> its state */
 let st = {};
 let vacation_own = false;
+/* room -> absent until (ms), 0: until ended */
+let absent = {};
 let loaded = false;
 /* fritzbox/home 0 since (ms), null: at home or unknown */
 let away_since = null;
@@ -294,6 +313,51 @@ function day_type(d)
 			return "weekend";
 	}
 	return "workday";
+}
+
+/* --- a room not in use --- */
+
+function absent_save()
+{
+	ow.config_set("absent", absent);
+}
+
+/* set absent, and still: a timed one ended is taken away */
+function absent_of(room, ms)
+{
+	if (!(room in absent))
+		return false;
+	const u = absent[room];
+	if (u > 0 && u <= ms) {
+		delete absent[room];
+		absent_save();
+		ow.event("heating room=" + room + " absent=0");
+		return false;
+	}
+	return true;
+}
+
+/* "1", "0", minutes or "HH:MM": the end in ms (0: open), -1 for "0",
+   null for a bad one */
+function absent_until(v, ms)
+{
+	if (v == "0")
+		return -1;
+	if (v == "1")
+		return 0;
+	const m = hhmm_min(v);
+	if (m !== null) {
+		const d = new Date(ms);
+		d.setHours(Math.floor(m / 60), m % 60, 0, 0);
+		let t = d.getTime();
+		if (t <= ms)
+			t += 24 * 60 * MIN_MS;
+		return t;
+	}
+	const n = Number(v);
+	if (!/^\d+$/.test(v) || n < 1 || n > 14 * 24 * 60)
+		return null;
+	return ms + n * MIN_MS;
 }
 
 /* --- the profile --- */
@@ -542,6 +606,16 @@ function sensor(room, temps)
 	return null;
 }
 
+/* the room's temperature for a boost to start from, null unknown */
+function boost_base_of(room)
+{
+	const s = state_of(room);
+	if (typeof s.temp == "number")
+		return s.temp;
+	const sen = sensor(room, ow.temps() || []);
+	return sen && typeof sen.temp == "number" && !sen.stale ? sen.temp : null;
+}
+
 /* --- deciding --- */
 
 /* the target of a room now, and why */
@@ -557,7 +631,10 @@ function target(room, ms, s)
 		why = "preheat";
 	}
 	if (s.boost_until > ms) {
-		return { t: t + s.boost_k, why: "boost" };
+		// above the target, or above the room as it was when the boost
+		// began: a boost in the evening, the target far below, heats too
+		const base = typeof s.boost_base == "number" ? Math.max(t, s.boost_base) : t;
+		return { t: base + s.boost_k, why: "boost" };
 	}
 	if (summer)
 		return { t: num(ropt(room, "frost", 12), 12), why: "summer" };
@@ -566,17 +643,30 @@ function target(room, ms, s)
 		t -= s.solar;
 		why = "solar";
 	}
+	// the largest of vacation, nobody at home and the room not in use
+	let dec = 0, dwhy = null;
 	if (vacation()) {
-		t -= num(ropt(room, "vacation_decrease", 4), 4);
-		why = "vacation";
+		dec = num(ropt(room, "vacation_decrease", 4), 4);
+		dwhy = "vacation";
 	} else if (away_since !== null) {
 		const d = new Date(ms);
 		const m = d.getHours() * 60 + d.getMinutes();
 		const after = num(ropt(room, "away_after", 30), 30);
 		if (in_span(ropt(room, "presence_day", "08:00-22:00"), m) && ms - away_since >= after * MIN_MS) {
-			t -= num(ropt(room, "away_decrease", 2), 2);
-			why = "away";
+			dec = num(ropt(room, "away_decrease", 2), 2);
+			dwhy = "away";
 		}
+	}
+	if (absent_of(room, ms)) {
+		const a = num(ropt(room, "absent_decrease", 3), 3);
+		if (dwhy === null || a > dec) {
+			dec = a;
+			dwhy = "absent";
+		}
+	}
+	if (dwhy !== null) {
+		t -= dec;
+		why = dwhy;
 	}
 	const frost = num(ropt(room, "frost", 12), 12);
 	if (t < frost) {
@@ -595,8 +685,9 @@ function relays(room)
 function state_of(room)
 {
 	if (!st[room])
-		st[room] = { on: false, since: 0, pause_until: 0, boost_until: 0, boost_k: 0,
+		st[room] = { on: false, since: 0, pause_until: 0, boost_until: 0, boost_k: 0, boost_base: null,
 			target: null, why: "", temp: null, hum: null, window: false, windows: [], sub: {},
+			win_since: 0, recover_until: 0,
 			on_ms: 0, preheat: null, phase: null, after: null, solar: 0,
 			hist: [], cyc_start: 0, cyc_target: null, cyc_on: 0, duty: null, pred: null, slope: null };
 	return st[room];
@@ -615,6 +706,7 @@ function save_state(ms)
 		const s = st[room];
 		r[room] = { on_ms: Math.round(s.on_ms),
 			boost_until: s.boost_until > ms ? s.boost_until : 0, boost_k: s.boost_k,
+			boost_base: s.boost_until > ms ? s.boost_base : null,
 			hist: s.hist.map(x => [ Math.round(x[0] / 1000), Math.round(x[1] * 100) / 100 ]) };
 	}
 	ow.config_set(STATE_KEY, { day: tick_day, at: Math.round(ms / 1000), rooms: r });
@@ -636,6 +728,7 @@ function restore_state(ms, day)
 		if (isFinite(o.boost_until) && o.boost_until > ms && isFinite(o.boost_k)) {
 			s.boost_until = +o.boost_until;
 			s.boost_k = +o.boost_k;
+			s.boost_base = isFinite(o.boost_base) && o.boost_base !== null ? +o.boost_base : null;
 		}
 		if (Array.isArray(o.hist))
 			s.hist = o.hist.filter(x => Array.isArray(x) && isFinite(x[0]) && isFinite(x[1])
@@ -778,6 +871,16 @@ function check(room, ms, temps, pins)
 		ow.event("heating room=" + room + " window=" + (win.length ? 1 : 0)
 			+ (win.length ? " by=" + win.join(",").replace(/\s/g, "_") : "")
 			+ (mode() == "shadow" ? " shadow=1" : ""));
+	if (win.length > 0 && !s.window)
+		s.win_since = ms;
+	// closed again: the room warms up by itself for a while
+	if (win.length == 0 && s.window && s.win_since) {
+		const hold = Math.min(num(ropt(room, "recover", 30), 30) * MIN_MS, 2 * (ms - s.win_since));
+		s.recover_until = hold > 0 ? ms + hold : 0;
+		if (hold >= MIN_MS)
+			ow.event("heating room=" + room + " recover=" + Math.round(hold / MIN_MS)
+				+ (mode() == "shadow" ? " shadow=1" : ""));
+	}
 	s.window = win.length > 0;
 	s.windows = win;
 
@@ -794,6 +897,9 @@ function check(room, ms, temps, pins)
 	} else if (s.on && ms - s.since >= max_on) {
 		want = false; why = "max_on"; force = true;
 		s.pause_until = ms + pause;
+	} else if (s.recover_until > ms && tg.why != "boost" && temp >= tg.t - 1) {
+		// after a window: what heats now comes when the room is warm again
+		want = false; why = "recover"; force = true;
 	} else if (tg.why == "boost") {
 		// asked for by hand: heats until the boost target is reached,
 		// no forecast, no early_off, no waiting for min_switch to start
@@ -956,6 +1062,7 @@ function state_json(ms)
 			cycle_on: s.cyc_start ? Math.round(s.cyc_on / MIN_MS) : null,
 			cycle_at: s.cyc_start ? clock(s.cyc_start) : null,
 			on_today: Math.round(s.on_ms / MIN_MS),
+			absent: room in absent, absent_until: absent[room] > 0 ? clock(absent[room]) : null,
 			boost_min: s.boost_until > ms ? Math.ceil((s.boost_until - ms) / MIN_MS) : 0,
 			boost_k: s.boost_until > ms ? s.boost_k : num(b.kelvin, 2),
 			next: p.next ? { time: hhmm(p.next.m), t: p.next.t } : null,
@@ -966,7 +1073,7 @@ function state_json(ms)
 				return { name: names[k] || k, on: k in real ? real[k] : null,
 					want: !!s.sub[k], factor: num(r.factor, 1) };
 			}) });
-		out.controls.push("heating/" + room + "/boost");
+		out.controls.push("heating/" + room + "/boost", "heating/" + room + "/absent");
 	}
 	return JSON.stringify(out);
 }
@@ -977,7 +1084,7 @@ function files_sync()
 {
 	let want = [ "status/heating", "heating/state", "heating/vacation", "heating/mode" ];
 	for (const room of Object.keys(rooms()))
-		want.push("heating/" + room + "/target", "heating/" + room + "/boost");
+		want.push("heating/" + room + "/target", "heating/" + room + "/boost", "heating/" + room + "/absent");
 	for (const f of files)
 		if (!want.includes(f))
 			ow.file_remove(f);
@@ -998,9 +1105,11 @@ function onRead(path)
 		return vacation_own ? "1\n" : "0\n";
 	if (path == "heating/mode")
 		return mode() + "\n";
-	const m = /^heating\/([^\/]+)\/(target|boost)$/.exec(path);
+	const m = /^heating\/([^\/]+)\/(target|boost|absent)$/.exec(path);
 	if (!m || !(m[1] in rooms()))
 		return null;
+	if (m[2] == "absent")
+		return absent_of(m[1], ms) ? "1\n" : "0\n";
 	const s = state_of(m[1]);
 	if (m[2] == "target")
 		return s.target === null ? "" : s.target.toFixed(2) + "\n";
@@ -1028,6 +1137,22 @@ function onWrite(path, data)
 		}
 		return true;
 	}
+	const a = /^heating\/([^\/]+)\/absent$/.exec(path);
+	if (a) {
+		if (!(a[1] in rooms()))
+			return false;
+		const u = absent_until(v, ms);
+		if (u === null)
+			return false;
+		if (u < 0)
+			delete absent[a[1]];
+		else
+			absent[a[1]] = u;
+		absent_save();
+		ow.event("heating room=" + a[1] + " absent=" + (u < 0 ? 0 : 1)
+			+ (u > 0 ? " until=" + clock(u) : ""));
+		return true;
+	}
 	const m = /^heating\/([^\/]+)\/boost$/.exec(path);
 	if (!m || !(m[1] in rooms()))
 		return false;
@@ -1041,6 +1166,8 @@ function onWrite(path, data)
 		return false;
 	s.boost_until = mins > 0 ? ms + mins * MIN_MS : 0;
 	s.boost_k = k;
+	// the room now: the boost heats at least k above it
+	s.boost_base = mins > 0 ? boost_base_of(room) : null;
 	ow.event("heating room=" + room + " boost=" + mins + (mins > 0 ? " kelvin=" + k : ""));
 	return true;
 }
@@ -1053,6 +1180,12 @@ function onAction(code)
 	if (!loaded) {
 		loaded = true;
 		vacation_own = opt("vacation", false) === true;
+		const ab = opt("absent", {});
+		absent = {};
+		if (ab && typeof ab == "object" && !Array.isArray(ab))
+			for (const r of Object.keys(ab))
+				if (isFinite(ab[r]) && +ab[r] >= 0)
+					absent[r] = +ab[r];
 	}
 	files_sync();
 	if (mode() != last_mode) {

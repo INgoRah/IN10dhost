@@ -30,7 +30,8 @@
  *     a run, e.g. echo hairdryer > /mnt/1wire/loads/label names the
  *     last unknown run, "hairdryer 07:12" the run started closest to
  *     then, within 5 min (also one taken for a kettle); the oven or the
- *     dishwasher only get the new name. Its power +-15 % and half to twice its
+ *     dishwasher only get the new name. A device still on (no run yet)
+ *     gets the name as well: told and learned by it once it is off. Its power +-15 % and half to twice its
  *     length (+2 min) become the device; naming more runs widens it.
  *   - the base load: the lowest 15 min mean of the day
  *
@@ -308,11 +309,16 @@ function step(t, dw)
 	if (best < 0)
 		return;
 	const o = open.splice(best, 1)[0];
-	run(o.t, t, (o.w + down) / 2);
+	run(o.t, t, (o.w + down) / 2, o.label);
 }
 
-function run(start, end, w)
+function run(start, end, w, label)
 {
+	// named while it was on: learned and told by that name
+	if (label) {
+		learn(label, w, (end - start) / 60000);
+		return tell(label, start, end, w, Math.round(w * (end - start) / 3600000));
+	}
 	// while an oven may be heating: its own switching, decided later
 	if (oven && start >= oven.start - 60000) {
 		if (oven.state == "on")
@@ -561,14 +567,12 @@ function running(now)
 		if (oven && oven.state != "hot" && o.t >= oven.start - 60000)
 			continue;
 		const min = Math.round((now - o.t) / 60000);
-		let what = null;
-		if (o.w >= hp.min_w && o.w <= hp.max_w)
+		// named while on, else a guess
+		let what = o.label || null;
+		if (!what && o.w >= hp.min_w && o.w <= hp.max_w)
 			what = phase ? "dishwasher, 2nd heating" : min >= pattern("kettle").max_min ? "heating (dishwasher?)" : "heating";
-		else {
-			const own = own_device(o.w, Math.max(min, 1));
-			if (own)
-				what = own;
-		}
+		else if (!what)
+			what = own_device(o.w, Math.max(min, 1));
 		if (what || o.w >= Number(opt("unknown_w", 500)))
 			r.push({ label: what || "on", value: Math.round(o.w) + " W since " + hhmm(o.t) });
 	}
@@ -655,9 +659,26 @@ function label(text)
 				break;
 		}
 	}
-	if (!r)
-		return label_err(at === null ? "no unknown run today" : "no run started within 5 min of "
-			+ m[2].padStart(2, "0") + ":" + m[3]);
+	if (!r) {
+		// a device still on: named once it is off, learned then
+		let on = null, err = Infinity;
+		for (const o of open_now()) {
+			const d = new Date(o.t);
+			const diff = at === null ? 0 : Math.abs(d.getHours() * 60 + d.getMinutes() - at);
+			if (diff <= 5 && (at === null ? !on || o.t > on.t : diff < err)) {
+				on = o;
+				err = diff;
+			}
+		}
+		if (on) {
+			on.label = name;
+			label_error = "";
+			ow.event("load label=" + name + " start=" + hhmm(on.t) + " w=" + Math.round(on.w) + " running=1");
+			return true;
+		}
+		return label_err(at === null ? "no unknown run today, nothing on now" : "no run started within 5 min of "
+			+ m[2].padStart(2, "0") + ":" + m[3] + ", nor anything on since then");
+	}
 	label_error = "";
 	// a run of its own power: learned; one switching on and off (the
 	// oven, the dishwasher) only gets the name
@@ -668,10 +689,22 @@ function label(text)
 		ow.event("load label=" + name + " start=" + hhmm(r.start) + " minutes=" + r.minutes + " was=" + was);
 		return true;
 	}
+	learn(name, w, r.minutes);
+	const was = r.name;
+	r.name = name;
+	ow.event("load label=" + name + " start=" + hhmm(r.start) + " minutes=" + r.minutes
+		+ " w=" + Math.round(w) + " was=" + was);
+	return true;
+}
+
+/* a run of name with that power and length: an own device, or one
+   learned before widened */
+function learn(name, w, minutes)
+{
 	let d = opt("devices", {});
 	d = d && typeof d == "object" ? JSON.parse(JSON.stringify(d)) : {};
 	const lo = { min_w: Math.round(w * 0.85), max_w: Math.round(w * 1.15),
-		min_min: Math.max(0.5, Math.floor(r.minutes * 0.5)), max_min: Math.ceil(r.minutes * 2 + 2) };
+		min_min: Math.max(0.5, Math.floor(minutes * 0.5)), max_min: Math.ceil(minutes * 2 + 2) };
 	const o = d[name];
 	if (o && typeof o == "object" && typeof o.min_w == "number" && typeof o.max_w == "number") {
 		o.min_w = Math.min(o.min_w, lo.min_w);
@@ -682,11 +715,6 @@ function label(text)
 	} else
 		d[name] = Object.assign(lo, { n: 1 });
 	ow.config_set("devices", d);
-	const was = r.name;
-	r.name = name;
-	ow.event("load label=" + name + " start=" + hhmm(r.start) + " minutes=" + r.minutes
-		+ " w=" + Math.round(w) + " was=" + was);
-	return true;
 }
 
 let label_error = "";

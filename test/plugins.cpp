@@ -3008,6 +3008,26 @@ TEST_F(PluginsTest, HeatingScript)
 	dev->data[PIO_LS] = 0x00;
 	plugins.action(ACT_PERIODIC_SECOND);
 	EXPECT_TRUE(on(2));
+
+	// closed again after an opening: twice as long without heating while
+	// the room warms up by itself (here about 1 s open, 2 s after); not
+	// when more than 1 K below the target
+	float cold = sen->temp;
+	sen->temp = 20.5f;
+	dev->data[PIO_LS] = 1 << 5;
+	plugins.action(ACT_PERIODIC_SECOND);
+	std::this_thread::sleep_for(std::chrono::milliseconds(250));
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	std::this_thread::sleep_for(std::chrono::milliseconds(800));
+	dev->data[PIO_LS] = 0x00;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	EXPECT_NE(read_file("status/heating").find("(recover)"), std::string::npos) << read_file("status/heating");
+	std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_TRUE(on(2));
+	sen->temp = cold;
 	dev->pins[5].role = PinRole::none;
 	load("on", xmas);
 
@@ -3018,6 +3038,23 @@ TEST_F(PluginsTest, HeatingScript)
 	EXPECT_EQ(read_file("heating/living/boost"), "30\n");
 	EXPECT_EQ(plugins.file_write("heating/living/boost", "0", 1), 1);
 	EXPECT_LT(plugins.file_write("heating/living/boost", "x", 1), 0);
+	// the room far above the target (an evening): the boost heats 1 K
+	// above the room as it was when the boost began
+	float was = sen->temp;
+	sen->temp = 22.5f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_FALSE(on(2));
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "30 1", 4), 4);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "23.50\n");
+	EXPECT_TRUE(on(2));
+	// it stays where it began, not moving with the room
+	sen->temp = 23.0f;
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "23.50\n");
+	EXPECT_EQ(plugins.file_write("heating/living/boost", "0", 1), 1);
+	sen->temp = was;
+	plugins.action(ACT_PERIODIC_SECOND);
 
 	// vacation: 4 K less, kept in the options
 	EXPECT_EQ(plugins.file_write("heating/vacation", "1", 1), 1);
@@ -3025,6 +3062,33 @@ TEST_F(PluginsTest, HeatingScript)
 	EXPECT_EQ(read_file("heating/living/target"), "17.00\n");
 	EXPECT_EQ(plugins.options_of("jsengine")["heating"]["options"]["vacation"], true);
 	EXPECT_EQ(plugins.file_write("heating/vacation", "0", 1), 1);
+
+	// a room not in use: 3 K less, kept in the options; vacation's 4 K wins
+	EXPECT_EQ(read_file("heating/living/absent"), "0\n");
+	EXPECT_EQ(plugins.file_write("heating/living/absent", "1", 1), 1);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "18.00\n");
+	EXPECT_EQ(read_file("heating/living/absent"), "1\n");
+	EXPECT_NE(read_file("status/heating").find("(absent)"), std::string::npos);
+	EXPECT_EQ(plugins.options_of("jsengine")["heating"]["options"]["absent"]["living"], 0);
+	EXPECT_EQ(plugins.file_write("heating/vacation", "1", 1), 1);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "17.00\n");
+	EXPECT_EQ(plugins.file_write("heating/vacation", "0", 1), 1);
+	EXPECT_LT(plugins.file_write("heating/living/absent", "x", 1), 0);
+	EXPECT_EQ(plugins.file_write("heating/living/absent", "0", 1), 1);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "21.00\n");
+	// for some minutes: ends by itself
+	EXPECT_EQ(plugins.file_write("heating/living/absent", "90", 1), 1);
+	plugins.action(ACT_PERIODIC_SECOND);
+	EXPECT_EQ(read_file("heating/living/target"), "18.00\n");
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["absent"], true);
+	// until a time
+	EXPECT_EQ(plugins.file_write("heating/living/absent", "23:59", 5), 5);
+	EXPECT_EQ(json::parse(read_file("heating/state"))["rooms"][0]["absent_until"], "23:59");
+	EXPECT_EQ(plugins.file_write("heating/living/absent", "0", 1), 1);
+	plugins.action(ACT_PERIODIC_SECOND);
 
 	// nobody at home: 2 K less
 	EXPECT_EQ(plugins.file_write("fritzbox/home", "0", 1), 1);
@@ -3182,8 +3246,12 @@ TEST_F(PluginsTest, HeatingScript)
 	plugins.action(ACT_PERIODIC_SECOND);
 	EXPECT_FALSE(on(2));
 	sen->win_open = false;
-	plugins.action(ACT_PERIODIC_SECOND);
-	EXPECT_TRUE(on(2));
+	// on again after the hold of twice the (short) open time
+	for (int i = 0; i < 30 && !on(2); i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		plugins.action(ACT_PERIODIC_SECOND);
+	}
+	EXPECT_TRUE(on(2)) << read_file("status/heating");
 
 	// on too long: off for the pause
 	sen->temp = 15.0f;
@@ -3207,7 +3275,7 @@ TEST_F(PluginsTest, HeatingScript)
 	EXPECT_EQ(hs["mode"], "shadow");
 	EXPECT_EQ(hs["day"], "weekend");
 	EXPECT_EQ(hs["home"], 1);
-	EXPECT_EQ(hs["controls"], json({ "heating/mode", "heating/vacation", "heating/living/boost" }));
+	EXPECT_EQ(hs["controls"], json({ "heating/mode", "heating/vacation", "heating/living/boost", "heating/living/absent" }));
 	ASSERT_EQ(hs["rooms"].size(), 1u);
 	json hr = hs["rooms"][0];
 	EXPECT_EQ(hr["name"], "living");
@@ -4128,8 +4196,15 @@ TEST_F(PluginsTest, InfluxWrite)
 		std::chrono::system_clock::now().time_since_epoch()).count();
 	EXPECT_LT(std::llabs(std::stoll(ts) - now), 60000) << ts;
 
+	// the fake has the lines before the plugin has its answer: wait
 	char buf[512] = {};
-	ASSERT_GT(plugins.file_read("status/influx", buf, sizeof(buf) - 1), 0);
+	for (int i = 0; i < 50; i++) {
+		std::memset(buf, 0, sizeof(buf));
+		ASSERT_GT(plugins.file_read("status/influx", buf, sizeof(buf) - 1), 0);
+		if (std::string(buf).find("sent 6 ") != std::string::npos)
+			break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
 	EXPECT_NE(std::string(buf).find("sent 6 waiting 0 dropped 0"), std::string::npos) << buf;
 	plugins.cleanup();
 
@@ -4265,6 +4340,18 @@ TEST_F(PluginsTest, LoadsScript)
 	ASSERT_GT(plugins.file_read("loads/label", lb, sizeof(lb) - 1), 0);
 	EXPECT_NE(std::string(lb).find("no run started within 5 min of 11:00"), std::string::npos) << lb;
 	EXPECT_EQ(plugins.file_write("loads/label", "Ofen 13:02", 10), 10);
+
+	// named while still on: told by that name once off, and learned
+	on.push_back({ at(20, 14, 30), at(20, 14, 50), 600 });
+	simulate(at(20, 14, 20), at(20, 14, 40));
+	EXPECT_EQ(plugins.file_write("loads/label", "staubsauger 14:31", 17), 17);
+	std::memset(wb, 0, sizeof(wb));
+	ASSERT_GT(plugins.file_read("web/loads", wb, sizeof(wb) - 1), 0);
+	EXPECT_NE(std::string(wb).find("▶ staubsauger"), std::string::npos) << wb;
+	simulate(at(20, 14, 40), at(20, 15, 10));
+	std::memset(lb, 0, sizeof(lb));
+	ASSERT_GT(plugins.file_read("loads/label", lb, sizeof(lb) - 1), 0);
+	EXPECT_NE(std::string(lb).find("staubsauger: "), std::string::npos) << lb;
 	logger.set_level(lvl);
 	logger.set_event_sink(nullptr);
 
@@ -4285,6 +4372,8 @@ TEST_F(PluginsTest, LoadsScript)
 	EXPECT_EQ(count("load name=hairdryer start=12:0"), 1u) << all;
 	EXPECT_EQ(count("load name=oven start=13:0"), 1u) << all;
 	EXPECT_EQ(count("load label=ofen start=13:0"), 1u) << all;
+	EXPECT_EQ(count("load label=staubsauger start=14:3"), 1u) << all;
+	EXPECT_EQ(count("load name=staubsauger start=14:3"), 1u) << all;
 	EXPECT_EQ(count("load name=kettle"), 1u) << all;
 	EXPECT_EQ(count("load name=dishwasher"), 1u) << all;
 	EXPECT_EQ(count("load name=unknown start=12:"), 0u) << all;

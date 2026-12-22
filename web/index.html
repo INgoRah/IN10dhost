@@ -491,7 +491,7 @@ function panelCard(p) {
 // --- heating: heating/state of heating.js ---
 
 const WHY = { summer: "summer", profile: "profile", preheat: "preheating", boost: "boost", away: "nobody home",
-	vacation: "vacation", frost: "frost guard", window: "window open", max_on: "max on-time pause",
+	absent: "room not in use", vacation: "vacation", frost: "frost guard", window: "window open", recover: "warming up after window", max_on: "max on-time pause",
 	sensor: "no sensor value", mode: "heating off", solar: "sun expected" };
 
 function setFile(path, value, btn) {
@@ -634,6 +634,16 @@ function heatRoom(h, r) {
 		b.type = "button";
 		b.onclick = () => setFile("heating/" + r.name + "/boost", m + " " + r.boost_k, b);
 		btns.append(b);
+	}
+	if (r.absent !== undefined) {
+		const ab = el("button", r.absent ? "end" : null, r.absent ? "In use again" : "Not in use");
+		ab.type = "button";
+		ab.setAttribute("aria-pressed", r.absent ? "true" : "false");
+		ab.title = r.absent ? (r.absent_until ? "not in use until " + r.absent_until : "not in use until switched back")
+			: "lower this room's target until switched back";
+		ab.onclick = () => setFile("heating/" + r.name + "/absent", r.absent ? 0 : 1, ab);
+		btns.append(ab);
+		if (r.absent) btns.append(el("span", "badge", "not in use" + (r.absent_until ? " until " + r.absent_until : "")));
 	}
 	card.append(btns);
 	return card;
