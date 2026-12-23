@@ -2,7 +2,7 @@
 #define _VERSION_H
 
 /* The release version, keep in step with debian/changelog */
-#define IN10DFS_VERSION "0.8.4"
+#define IN10DFS_VERSION "0.8.5"
 
 /* "<version>", followed by " (<git hash>[-dirty])" when built from a
    git checkout outside a Debian package build, see cmake/git_version.cmake */
