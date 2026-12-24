@@ -238,27 +238,37 @@ private:
 			return 0;
 		}
 		char errbuf[CURL_ERROR_SIZE] = {};
-		curl_easy_setopt(c, CURLOPT_URL, to.c_str());
-		curl_easy_setopt(c, CURLOPT_POST, 1L);
-		curl_easy_setopt(c, CURLOPT_POSTFIELDS, body.c_str());
-		curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)body.size());
-		curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
-		curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
-		curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-		curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
-		curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, collect);
-		curl_easy_setopt(c, CURLOPT_WRITEDATA, &answer);
-		curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
+		// the first option that fails stops it, as a failed perform does
+		CURLcode rc = CURLE_OK;
+		auto set = [&](CURLoption opt, auto val) {
+			CURLcode r = curl_easy_setopt(c, opt, val);
+			if (rc == CURLE_OK)
+				rc = r;
+		};
+		set(CURLOPT_URL, to.c_str());
+		set(CURLOPT_POST, 1L);
+		set(CURLOPT_POSTFIELDS, body.c_str());
+		set(CURLOPT_POSTFIELDSIZE, (long)body.size());
+		set(CURLOPT_CONNECTTIMEOUT, 5L);
+		set(CURLOPT_TIMEOUT, 20L);
+		set(CURLOPT_NOSIGNAL, 1L);
+		set(CURLOPT_PROTOCOLS_STR, "http,https");
+		set(CURLOPT_WRITEFUNCTION, collect);
+		set(CURLOPT_WRITEDATA, &answer);
+		set(CURLOPT_ERRORBUFFER, errbuf);
 		if (!u.empty()) {
-			curl_easy_setopt(c, CURLOPT_USERNAME, u.c_str());
-			curl_easy_setopt(c, CURLOPT_PASSWORD, pw.c_str());
+			set(CURLOPT_USERNAME, u.c_str());
+			set(CURLOPT_PASSWORD, pw.c_str());
 		}
 		long code = 0;
-		CURLcode r = curl_easy_perform(c);
-		if (r == CURLE_OK)
-			curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-		else
-			err = errbuf[0] ? errbuf : curl_easy_strerror(r);
+		if (rc == CURLE_OK)
+			rc = curl_easy_perform(c);
+		if (rc == CURLE_OK)
+			rc = curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+		if (rc != CURLE_OK) {
+			code = 0;
+			err = errbuf[0] ? errbuf : curl_easy_strerror(rc);
+		}
 		curl_easy_cleanup(c);
 		return code;
 	}
@@ -280,6 +290,7 @@ private:
 	{
 		std::string to, base, d, u, pw, body;
 		size_t n;
+		bool made;
 		{
 			std::lock_guard<std::mutex> lk(mtx);
 			if (buffer.empty())
@@ -290,6 +301,7 @@ private:
 			d = db;
 			u = user;
 			pw = password;
+			made = created;
 			n = std::min(buffer.size(), BATCH);
 			for (size_t i = 0; i < n; i++)
 				body += buffer[i] + "\n";
@@ -298,7 +310,7 @@ private:
 		std::string answer, err;
 		long code = post(to, body, u, pw, answer, err);
 		// a database that is not there yet: made once, then again
-		if (code == 404 && answer.find("database not found") != std::string::npos && !created) {
+		if (code == 404 && answer.find("database not found") != std::string::npos && !made) {
 			std::string a2, e2;
 			std::string q = "q=" + escape_url("CREATE DATABASE \"" + d + "\"");
 			long c2 = post(base + "/query", q, u, pw, a2, e2);
@@ -323,7 +335,7 @@ private:
 			failures = 0;
 			return true;
 		}
-		std::string e = code ? std::format("HTTP {}", code) : err;
+		std::string e = code ? std::format("HTTP {}", code) : std::move(err);
 		if (code && !answer.empty())
 			e += ": " + answer.substr(0, 200);
 		while (!e.empty() && (e.back() == '\n' || e.back() == '\r'))
@@ -336,7 +348,7 @@ private:
 		}
 		if (e != last_error && logger)
 			logger->warn("influx: " + e);
-		last_error = e;
+		last_error = std::move(e);
 		failures++;
 		return false;
 	}

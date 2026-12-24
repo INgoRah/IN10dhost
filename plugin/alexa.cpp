@@ -365,7 +365,7 @@ private:
 				curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)body.size()) == CURLE_OK;
 		CURLcode rc = ok ? curl_easy_perform(c) : CURLE_FAILED_INIT;
 		if (rc == CURLE_OK)
-			curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.code);
+			rc = curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.code);
 		curl_slist_free_all(hl);
 		curl_easy_cleanup(c);
 		if (rc != CURLE_OK) {
